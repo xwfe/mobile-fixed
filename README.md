@@ -17,7 +17,7 @@
 
 | 子项目目录 | 适用设备 / 系统 | 解决的问题 | 云端自动构建 |
 | :--- | :--- | :--- | :--- |
-| [`projects/pixel-voxi-wfc`](./projects/pixel-voxi-wfc/README.md) | Google Pixel 系列（已验证 Pixel 9 Pro / Android 17） | **免 Root、免 Xposed、免英国代理**在国内/海外漫游环境下解锁并直连拉起英国 VOXI（Vodafone UK `234-15`）原生 Wi-Fi Calling，同时修复上游清空 SIM 卡真实 IMSI 的问题 | [`.github/workflows/pixel-carrier-ims-voxi.yml`](./.github/workflows/pixel-carrier-ims-voxi.yml) |
+| [`projects/pixel-voxi-wfc`](./projects/pixel-voxi-wfc/README.md) | Google Pixel 系列（已验证 Pixel 9 Pro / Android 17） | **免 Root、免 Xposed、免英国代理**在国内/海外双卡环境下解锁英国 VOXI（Vodafone UK `234-15`）原生 Wi-Fi Calling，支持开机配合 Shevery 静默恢复双卡 5G/VoWiFi 配置、下拉磁贴一键切换「漫游飞行通话 / 双卡待机」以及国内 NTP 授时与 204 校验修复 | [`.github/workflows/pixel-carrier-ims-voxi.yml`](./.github/workflows/pixel-carrier-ims-voxi.yml) |
 
 ## 目录结构
 
@@ -29,9 +29,9 @@ mobile-fixed/
 ├── docs/
 │   └── project-structure.md           # 新增手机修复子项目的目录约定与补丁编写规范
 └── projects/
-    └── pixel-voxi-wfc/                # Google Pixel 免 Root 解锁英国 VOXI Wi-Fi Calling
+    └── pixel-voxi-wfc/                # Google Pixel 免 Root 解锁英国 VOXI Wi-Fi Calling 与国内双卡增强
         ├── README.md                  # 子项目快速上手与日常操作手册
-        ├── docs/                      # 根因复盘、A/B 对照实验数据与底层权限原理解析
+        ├── docs/                      # 根因复盘、A/B 对照实验数据、权限原理与国内双卡增强说明
         ├── patches/                   # 上游源码自适应补丁脚本与基准 diff
         └── tools/                     # 本地 ADB 即时注入脚本与零 PF 英国出口对照测试工具
 ```
@@ -59,4 +59,4 @@ mobile-fixed/
 ## 扩展阅读
 
 - [新增子项目与目录规范](./docs/project-structure.md)
-- [Pixel 9 Pro 免 Root 拉起英国 VOXI Wi-Fi Calling 完整指南](./projects/pixel-voxi-wfc/README.md)
+- [Pixel 9 Pro 免 Root 拉起英国 VOXI Wi-Fi Calling 与国内双卡完整指南](./projects/pixel-voxi-wfc/README.md)
