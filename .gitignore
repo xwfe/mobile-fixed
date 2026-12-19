@@ -1,0 +1,26 @@
+# Compiled mobile binaries & local artifacts (never commit to Git)
+dist/
+*.apk
+*.aab
+*.apks
+*.idsig
+*.jar
+*.class
+*.dex
+
+# Signing keys & local properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+local.properties
+
+# Python / Java / macOS / IDE caches
+__pycache__/
+*.py[cod]
+.venv/
+.gradle/
+build/
+.idea/
+.vscode/
+.DS_Store

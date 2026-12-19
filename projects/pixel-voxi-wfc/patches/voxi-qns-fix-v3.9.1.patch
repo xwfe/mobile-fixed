@@ -1,0 +1,272 @@
+diff --git a/app/src/main/java/io/github/vvb2060/ims/model/Feature.kt b/app/src/main/java/io/github/vvb2060/ims/model/Feature.kt
+index a31fac8..3de83c6 100644
+--- a/app/src/main/java/io/github/vvb2060/ims/model/Feature.kt
++++ b/app/src/main/java/io/github/vvb2060/ims/model/Feature.kt
+@@ -33,6 +33,12 @@ enum class Feature(
+         R.string.vowifi_desc,
+         true,
+     ),
++    VOWIFI_ROAMING_AIRPLANE(
++        FeatureValueType.BOOLEAN,
++        R.string.vowifi_roaming_airplane,
++        R.string.vowifi_roaming_airplane_desc,
++        true,
++    ),
+     VT(
+         FeatureValueType.BOOLEAN,
+         R.string.vt,
+diff --git a/app/src/main/java/io/github/vvb2060/ims/model/FeatureConfigMapper.kt b/app/src/main/java/io/github/vvb2060/ims/model/FeatureConfigMapper.kt
+index b6a02c8..438815f 100644
+--- a/app/src/main/java/io/github/vvb2060/ims/model/FeatureConfigMapper.kt
++++ b/app/src/main/java/io/github/vvb2060/ims/model/FeatureConfigMapper.kt
+@@ -14,6 +14,7 @@ object FeatureConfigMapper {
+     private const val KEY_VONR_ENABLED = "vonr_enabled_bool"
+     private const val KEY_VONR_SETTING_VISIBILITY = "vonr_setting_visibility_bool"
+     private const val KEY_SIM_COUNTRY_ISO_OVERRIDE = "sim_country_iso_override_string"
++    const val KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN = "qns.block_iwlan_in_international_roaming_without_wwan_bool"
+     private val FIVE_G_THRESHOLDS = intArrayOf(-128, -118, -108, -98)
+ 
+     val readKeys: Array<String> = linkedSetOf(
+@@ -37,6 +38,7 @@ object FeatureConfigMapper {
+         KEY_VONR_ENABLED,
+         KEY_VONR_SETTING_VISIBILITY,
+         KEY_SIM_COUNTRY_ISO_OVERRIDE,
++        KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN,
+     ).toTypedArray()
+ 
+     fun fromBundle(bundle: Bundle): Map<Feature, FeatureValue> {
+@@ -76,6 +78,16 @@ object FeatureConfigMapper {
+             FeatureValueType.BOOLEAN
+         )
+ 
++        val qnsRoamingAirplaneAllowed = if (bundle.containsKey(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN)) {
++            !bundle.getBoolean(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN, true)
++        } else {
++            Feature.VOWIFI_ROAMING_AIRPLANE.defaultValue as Boolean
++        }
++        map[Feature.VOWIFI_ROAMING_AIRPLANE] = FeatureValue(
++            qnsRoamingAirplaneAllowed,
++            FeatureValueType.BOOLEAN
++        )
++
+         map[Feature.VT] = FeatureValue(
+             bundle.getBooleanOrDefault(
+                 CarrierConfigManager.KEY_CARRIER_VT_AVAILABLE_BOOL,
+diff --git a/app/src/main/java/io/github/vvb2060/ims/privileged/ImsModifier.kt b/app/src/main/java/io/github/vvb2060/ims/privileged/ImsModifier.kt
+index 96fffc2..cc1c395 100644
+--- a/app/src/main/java/io/github/vvb2060/ims/privileged/ImsModifier.kt
++++ b/app/src/main/java/io/github/vvb2060/ims/privileged/ImsModifier.kt
+@@ -32,6 +32,8 @@ class ImsModifier : Instrumentation() {
+             "connected_mmwave:5G_Plus,connected:5G,connected_rrc_idle:5G,not_restricted_rrc_idle:5G,not_restricted_rrc_con:5G"
+         private const val BUNDLE_COUNTRY_MCC_OVERRIDE = "country_mcc_override"
+         private const val BUNDLE_COUNTRY_MNC_HINT = "country_mnc_hint"
++        const val KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN = "qns.block_iwlan_in_international_roaming_without_wwan_bool"
++        const val KEY_QNS_SUPPORT_WFC_AIRPLANE = "qns.support_wfc_during_airplane_mode_bool"
+         private val NR_ADVANCED_BANDS_FOR_CHINA = intArrayOf(
+             1, 3, 8, 28, 41, 78, 79
+         )
+@@ -60,6 +62,7 @@ class ImsModifier : Instrumentation() {
+             enable5GThreshold: Boolean,
+             enable5GPlusIcon: Boolean,
+             enableShow4GForLTE: Boolean,
++            enableVoWiFiRoamingAirplane: Boolean = true,
+         ): Bundle {
+             val bundle = Bundle()
+             // 运营商名称
+@@ -131,6 +134,13 @@ class ImsModifier : Instrumentation() {
+                 bundle.putBoolean("show_wifi_calling_icon_in_status_bar_bool", true)
+                 // KEY_WFC_SPN_FORMAT_IDX_INT
+                 bundle.putInt("wfc_spn_format_idx_int", 6)
++                if (enableVoWiFiRoamingAirplane) {
++                    bundle.putBoolean(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN, false)
++                    bundle.putBoolean(KEY_QNS_SUPPORT_WFC_AIRPLANE, true)
++                    bundle.putBoolean("carrier_wfc_ims_roaming_available_bool", true)
++                    bundle.putBoolean("carrier_default_wfc_ims_roaming_enabled_bool", true)
++                    bundle.putInt("carrier_default_wfc_ims_roaming_mode_int", 2)
++                }
+             }
+ 
+             // VoNR (5G 语音) 配置
+@@ -267,6 +277,14 @@ class ImsModifier : Instrumentation() {
+             val baseValues = if (reset) null else arguments.toPersistableBundle()
+             for (subId in subIds) {
+                 val values = baseValues?.let { PersistableBundle(it) }
++                val prevCfg = runCatching { cm.getConfigForSubId(subId) }.getOrNull()
++                val alreadyUnblocked = prevCfg != null &&
++                    prevCfg.containsKey(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN) &&
++                    !prevCfg.getBoolean(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN, true)
++                val wantsQnsUnblock = values != null &&
++                    values.containsKey(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN) &&
++                    !values.getBoolean(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN, true)
++
+                 Log.i(TAG, "overrideConfig for subId $subId with values $values")
+                 applyOverrideConfig(
+                     cm,
+@@ -278,6 +296,8 @@ class ImsModifier : Instrumentation() {
+                     clearCarrierTestOverride(subId)
+                 } else if (!countryMccOverride.isNullOrBlank()) {
+                     applyCarrierTestMccOverride(subId, countryMccOverride, countryMncHint)
++                } else if (wantsQnsUnblock && !alreadyUnblocked) {
++                    reloadQnsCarrierIdSafely(cm, subId, values!!, preferPersistent)
+                 }
+             }
+         } finally {
+@@ -365,15 +385,16 @@ class ImsModifier : Instrumentation() {
+         val telephony = ITelephony.Stub.asInterface(ShizukuBinderWrapper(binder))
+             ?: throw IllegalStateException("ITelephony unavailable")
+         Log.i(TAG, "setCarrierTestOverride for subId=$subId mccmnc=$mccmnc")
++        // Pass null (never empty string "") for IMSI/ICCID/GID/SPN so genuine SIM credentials remain intact.
+         telephony.setCarrierTestOverride(
+             subId,
+             mccmnc,
+-            "",
+-            "",
+-            "",
+-            "",
+-            "",
+-            "",
++            null,
++            null,
++            null,
++            null,
++            null,
++            null,
+             null,
+             null
+         )
+@@ -386,43 +407,49 @@ class ImsModifier : Instrumentation() {
+         val telephony = ITelephony.Stub.asInterface(ShizukuBinderWrapper(binder))
+             ?: throw IllegalStateException("ITelephony unavailable")
+ 
+-        val clearMethod = runCatching {
+-            telephony.javaClass.getMethod("clearCarrierTestOverride", Int::class.javaPrimitiveType)
+-        }.getOrNull()
+-
+-        if (clearMethod != null) {
+-            Log.i(TAG, "clearCarrierTestOverride for subId=$subId")
+-            clearMethod.invoke(telephony, subId)
+-            return
+-        }
+-
+-        val currentMccMnc = resolveActiveSubscriptionMccMnc(subId)
+-        if (currentMccMnc.isNullOrBlank()) {
+-            Log.w(
+-                TAG,
+-                "clearCarrierTestOverride unavailable and unable to resolve MCCMNC for subId=$subId; skip fallback to avoid empty operator override"
+-            )
+-            return
+-        }
+-
+-        Log.i(
+-            TAG,
+-            "clearCarrierTestOverride unavailable, fallback setCarrierTestOverride(current=$currentMccMnc) for subId=$subId"
+-        )
++        // AOSP CarrierTestOverride.isClearOverride() checks that all 7 parameters are null,
++        // flipping isInTestMode="false" and restoring 100% genuine SIM IMSI/MCCMNC/GID1.
++        Log.i(TAG, "clearCarrierTestOverride (all-null isClearOverride=true) for subId=$subId")
+         telephony.setCarrierTestOverride(
+             subId,
+-            currentMccMnc,
+-            "",
+-            "",
+-            "",
+-            "",
+-            "",
+-            "",
++            null,
++            null,
++            null,
++            null,
++            null,
++            null,
++            null,
+             null,
+             null
+         )
+     }
+ 
++    @Throws(Exception::class)
++    private fun reloadQnsCarrierIdSafely(
++        cm: CarrierConfigManager,
++        subId: Int,
++        values: PersistableBundle,
++        preferPersistent: Boolean,
++    ) {
++        val binder = ServiceManager.getService(Context.TELEPHONY_SERVICE) ?: return
++        val telephony = ITelephony.Stub.asInterface(ShizukuBinderWrapper(binder)) ?: return
++        val currentMccMnc = resolveActiveSubscriptionMccMnc(subId).orEmpty()
++        val bounceMccMnc = if (currentMccMnc == "23410") "23415" else "23410"
++        Log.i(TAG, "reloadQnsCarrierIdSafely: bouncing subId=$subId via $bounceMccMnc -> null to trigger QNS loadQnsConfigurations()")
++        try {
++            telephony.setCarrierTestOverride(
++                subId, bounceMccMnc, null, null, null, null, null, null, null, null
++            )
++            Thread.sleep(2200)
++        } finally {
++            telephony.setCarrierTestOverride(
++                subId, null, null, null, null, null, null, null, null, null
++            )
++        }
++        Thread.sleep(2400)
++        applyOverrideConfig(cm, subId, PersistableBundle(values), preferPersistent)
++    }
++
+     private fun resolveActiveSubscriptionMccMnc(subId: Int): String? {
+         val sm = context.getSystemService(SubscriptionManager::class.java) ?: return null
+         val info = sm.activeSubscriptionInfoList?.firstOrNull { it.subscriptionId == subId } ?: return null
+diff --git a/app/src/main/java/io/github/vvb2060/ims/ui/MainActivity.kt b/app/src/main/java/io/github/vvb2060/ims/ui/MainActivity.kt
+index 58ea27a..0384a61 100644
+--- a/app/src/main/java/io/github/vvb2060/ims/ui/MainActivity.kt
++++ b/app/src/main/java/io/github/vvb2060/ims/ui/MainActivity.kt
+@@ -1181,6 +1181,7 @@ class MainActivity : BaseActivity() {
+                                     enable5GThreshold = (mapToDump[Feature.FIVE_G_THRESHOLDS]?.data ?: true) as Boolean,
+                                     enable5GPlusIcon = (mapToDump[Feature.FIVE_G_PLUS_ICON]?.data ?: true) as Boolean,
+                                     enableShow4GForLTE = (mapToDump[Feature.SHOW_4G_FOR_LTE]?.data ?: false) as Boolean,
++                                    enableVoWiFiRoamingAirplane = (mapToDump[Feature.VOWIFI_ROAMING_AIRPLANE]?.data ?: true) as Boolean,
+                                 )
+                                 val snapshotText = buildEditableConfigSnapshotText(
+                                     selectedSim = sim,
+diff --git a/app/src/main/java/io/github/vvb2060/ims/viewmodel/MainViewModel.kt b/app/src/main/java/io/github/vvb2060/ims/viewmodel/MainViewModel.kt
+index 078e45d..dc993e7 100644
+--- a/app/src/main/java/io/github/vvb2060/ims/viewmodel/MainViewModel.kt
++++ b/app/src/main/java/io/github/vvb2060/ims/viewmodel/MainViewModel.kt
+@@ -409,6 +409,7 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
+             if (selectedSim.subId == -1) null else selectedSim.mnc
+         val enableVoLTE = (map[Feature.VOLTE]?.data ?: true) as Boolean
+         val enableVoWiFi = (map[Feature.VOWIFI]?.data ?: true) as Boolean
++        val enableVoWiFiRoamingAirplane = (map[Feature.VOWIFI_ROAMING_AIRPLANE]?.data ?: true) as Boolean
+         val enableVT = (map[Feature.VT]?.data ?: true) as Boolean
+         val enableVoNR = (map[Feature.VONR]?.data ?: true) as Boolean
+         val enableCrossSIM = (map[Feature.CROSS_SIM]?.data ?: true) as Boolean
+@@ -432,7 +433,8 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
+             enable5GNR,
+             enable5GThreshold,
+             enable5GPlusIcon,
+-            enableShow4GForLTE
++            enableShow4GForLTE,
++            enableVoWiFiRoamingAirplane
+         )
+         bundle.putInt(ImsModifier.BUNDLE_SELECT_SIM_ID, selectedSim.subId)
+         bundle.putBoolean(ImsModifier.BUNDLE_PREFER_PERSISTENT, canUsePersistentOverride)
+diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
+index c5d7083..41ea737 100644
+--- a/app/src/main/res/values-zh-rCN/strings.xml
++++ b/app/src/main/res/values-zh-rCN/strings.xml
+@@ -320,4 +320,6 @@
+ 
+     <!-- Logcat -->
+     <string name="title_filter_log_level">请选择日志过滤等级</string>
++    <string name="vowifi_roaming_airplane">漫游飞行模式 VoWiFi 解锁 (QNS)</string>
++    <string name="vowifi_roaming_airplane_desc">解除 Pixel QNS 对国际漫游飞行模式下 Wi-Fi 通话的拦截，并以全 null 安全热重载 QNS 保留真实 SIM IMSI（适配 VOXI / Vodafone UK）</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index a8e9c7e..6546853 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -320,4 +320,6 @@
+ 
+     <!-- Logcat -->
+     <string name="title_filter_log_level">Select filter log level</string>
++    <string name="vowifi_roaming_airplane">Roaming Airplane VoWiFi (QNS)</string>
++    <string name="vowifi_roaming_airplane_desc">Unblocks Pixel QNS international roaming Wi-Fi Calling in Airplane Mode and reloads QNS safely without wiping SIM IMSI (VOXI / Vodafone UK)</string>
+ </resources>

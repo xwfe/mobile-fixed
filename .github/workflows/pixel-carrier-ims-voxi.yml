@@ -1,0 +1,209 @@
+name: Build Pixel Carrier IMS (VOXI Edition)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "上游源码仓库 (owner/repo)"
+        required: true
+        default: "ryfineZ/carrier-ims-for-pixel"
+      upstream_ref:
+        description: "目标版本 (填 latest 自动拉取最新稳定版 Release Tag，也可填指定 Tag 或分支)"
+        required: true
+        default: "latest"
+      build_variant:
+        description: "编译变体 (both=共存版+替换版, coexist=仅共存版, replace=仅原包名替换版)"
+        required: true
+        type: choice
+        default: "both"
+        options:
+          - both
+          - coexist
+          - replace
+      publish_release:
+        description: "编译成功后是否同步发布到本仓库 GitHub Releases"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Patch & Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout mobile-fixed
+        uses: actions/checkout@v4
+
+      - name: Resolve latest stable upstream release tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          if [[ "${UPSTREAM_REF}" == "latest" ]]; then
+            echo "Querying latest stable release from ${UPSTREAM_REPO}..."
+            TAG=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+            if [[ -z "${TAG}" || "${TAG}" == "null" ]]; then
+              echo "No formal GitHub Release found; falling back to latest non-prerelease tag..."
+              TAG=$(gh api "repos/${UPSTREAM_REPO}/tags?per_page=30" --jq '[.[].name | select(test("alpha|beta|rc|dev"; "i") | not)][0]')
+            fi
+            if [[ -z "${TAG}" || "${TAG}" == "null" ]]; then
+              echo "::error::Unable to resolve latest stable tag from ${UPSTREAM_REPO}"
+              exit 1
+            fi
+          else
+            TAG="${UPSTREAM_REF}"
+          fi
+          SAFE_TAG=$(echo "${TAG}" | tr '/:' '--')
+          echo "resolved_ref=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "safe_tag=${SAFE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved upstream ref: ${TAG}"
+
+      - name: Clone upstream repository (full history for accurate gitVersionCode)
+        env:
+          UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+          RESOLVED_REF: ${{ steps.resolve.outputs.resolved_ref }}
+        run: |
+          set -euo pipefail
+          git clone "https://github.com/${UPSTREAM_REPO}.git" upstream
+          cd upstream
+          git checkout "${RESOLVED_REF}"
+          UPSTREAM_SHA=$(git rev-parse --short=8 HEAD)
+          UPSTREAM_COUNT=$(git rev-list HEAD --count)
+          echo "UPSTREAM_SHA=${UPSTREAM_SHA}" >> "$GITHUB_ENV"
+          echo "UPSTREAM_COUNT=${UPSTREAM_COUNT}" >> "$GITHUB_ENV"
+          echo "Checked out ${RESOLVED_REF} (commit=${UPSTREAM_SHA}, versionCode=${UPSTREAM_COUNT})"
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Prepare signing keystore (Secrets or auto-generated PKCS12 fallback)
+        env:
+          SIGN_KEY_STORE_BASE64: ${{ secrets.SIGN_KEY_STORE_BASE64 }}
+          SIGN_KEY_STORE_PASSWORD: ${{ secrets.SIGN_KEY_STORE_PASSWORD }}
+          SIGN_KEY_ALIAS: ${{ secrets.SIGN_KEY_ALIAS }}
+          SIGN_KEY_PASSWORD: ${{ secrets.SIGN_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="${RUNNER_TEMP}/release-signing.p12"
+          if [[ -n "${SIGN_KEY_STORE_BASE64}" && -n "${SIGN_KEY_STORE_PASSWORD}" && -n "${SIGN_KEY_ALIAS}" && -n "${SIGN_KEY_PASSWORD}" ]]; then
+            echo "Using repository signing secrets..."
+            echo "${SIGN_KEY_STORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+            KS_PASS="${SIGN_KEY_STORE_PASSWORD}"
+            KS_ALIAS="${SIGN_KEY_ALIAS}"
+            KEY_PASS="${SIGN_KEY_PASSWORD}"
+            echo "SIGNING_MODE=Repository Secret Keystore" >> "$GITHUB_ENV"
+          else
+            echo "No signing secrets configured; generating self-signed release keystore..."
+            KS_PASS="voxi123456"
+            KS_ALIAS="voxi"
+            KEY_PASS="voxi123456"
+            keytool -genkeypair -v \
+              -keystore "${KEYSTORE_PATH}" \
+              -storetype PKCS12 \
+              -alias "${KS_ALIAS}" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "${KS_PASS}" \
+              -keypass "${KEY_PASS}" \
+              -dname "CN=CarrierIMS VOXI Edition, OU=MobileFixed, O=MobileFixed, L=Local, ST=Local, C=GB"
+            echo "SIGNING_MODE=Auto-Generated PKCS12 Keystore" >> "$GITHUB_ENV"
+          fi
+
+          cat > upstream/local.properties << EOF
+          sdk.dir=${ANDROID_HOME}
+          SIGN_KEY_STORE_FILE=${KEYSTORE_PATH}
+          SIGN_KEY_STORE_PASSWORD=${KS_PASS}
+          SIGN_KEY_ALIAS=${KS_ALIAS}
+          SIGN_KEY_PASSWORD=${KEY_PASS}
+          EOF
+
+      - name: Apply VOXI QNS patch & build signed Release APK(s)
+        env:
+          VARIANT: ${{ inputs.build_variant }}
+          SAFE_TAG: ${{ steps.resolve.outputs.safe_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p out-apks
+          PATCHER="${GITHUB_WORKSPACE}/projects/pixel-voxi-wfc/patches/apply_voxi_qns_patch.py"
+
+          cd upstream
+          chmod +x gradlew
+          python3 "${PATCHER}" .
+          git diff > "${GITHUB_WORKSPACE}/out-apks/applied-voxi-qns-${SAFE_TAG}.patch"
+
+          # Run unit tests once after patching to guard against upstream regressions
+          ./gradlew --no-daemon testDebugUnitTest
+
+          if [[ "${VARIANT}" == "both" || "${VARIANT}" == "coexist" ]]; then
+            echo "Building coexist variant (io.github.vvb2060.ims.voxi)..."
+            python3 "${PATCHER}" . --set-variant coexist
+            rm -rf app/build/outputs/apk/release/*
+            ./gradlew --no-daemon assembleRelease
+            cp -f app/build/outputs/apk/release/*.apk "${GITHUB_WORKSPACE}/out-apks/carrier-ims-voxi-coexist-${SAFE_TAG}.apk"
+          fi
+
+          if [[ "${VARIANT}" == "both" || "${VARIANT}" == "replace" ]]; then
+            echo "Building replace variant (io.github.vvb2060.ims.mod)..."
+            python3 "${PATCHER}" . --set-variant replace
+            rm -rf app/build/outputs/apk/release/*
+            ./gradlew --no-daemon assembleRelease
+            cp -f app/build/outputs/apk/release/*.apk "${GITHUB_WORKSPACE}/out-apks/carrier-ims-mod-voxi-${SAFE_TAG}.apk"
+          fi
+
+          cd "${GITHUB_WORKSPACE}/out-apks"
+          sha256sum *.apk *.patch > SHA256SUMS.txt
+          ls -lh
+
+      - name: Write Build Summary
+        env:
+          UPSTREAM_REPO: ${{ inputs.upstream_repo }}
+          RESOLVED_REF: ${{ steps.resolve.outputs.resolved_ref }}
+        run: |
+          {
+            echo "## Carrier IMS (VOXI Edition) 构建结果"
+            echo ""
+            echo "- **上游仓库**: \`${UPSTREAM_REPO}\`"
+            echo "- **上游版本**: \`${RESOLVED_REF}\` (\`${UPSTREAM_SHA}\`, \`versionCode=${UPSTREAM_COUNT}\`)"
+            echo "- **签名模式**: ${SIGNING_MODE}"
+            echo ""
+            echo "### 产物校验 (SHA-256)"
+            echo "\`\`\`text"
+            cat out-apks/SHA256SUMS.txt
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: carrier-ims-voxi-${{ steps.resolve.outputs.safe_tag }}
+          path: out-apks/*
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish GitHub Release (Optional)
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pixel-voxi-wfc-${{ steps.resolve.outputs.safe_tag }}
+          name: "Pixel Carrier IMS VOXI (${{ steps.resolve.outputs.resolved_ref }})"
+          body: |
+            基于上游 `${{ inputs.upstream_repo }}` 稳定版 `${{ steps.resolve.outputs.resolved_ref }}` (`${{ env.UPSTREAM_SHA }}`) 自动打补丁编译。
+
+            - **`carrier-ims-voxi-coexist-*.apk`** (`io.github.vvb2060.ims.voxi`)：可与原版 Carrier IMS 直接并存安装，无需卸载旧版。
+            - **`carrier-ims-mod-voxi-*.apk`** (`io.github.vvb2060.ims.mod`)：原包名替换版。
+          files: out-apks/*
+          prerelease: false
