@@ -17,7 +17,7 @@
 
 | 子项目目录 | 适用设备 / 系统 | 解决的问题 | 云端自动构建 |
 | :--- | :--- | :--- | :--- |
-| [`projects/pixel-voxi-wfc`](./projects/pixel-voxi-wfc/README.md) | Google Pixel 系列（已验证 Pixel 9 Pro / Android 17） | **免 Root、免 Xposed、免英国代理**在国内/海外双卡环境下解锁英国 VOXI（Vodafone UK `234-15`）原生 Wi-Fi Calling，支持开机配合 Shevery 静默恢复双卡 5G/VoWiFi 配置、下拉磁贴一键切换「漫游飞行通话 / 双卡待机」以及国内 NTP 授时与 204 校验修复 | [`.github/workflows/pixel-carrier-ims-voxi.yml`](./.github/workflows/pixel-carrier-ims-voxi.yml) |
+| [`projects/pixel-voxi-wfc`](./projects/pixel-voxi-wfc/README.md) | Google Pixel 系列（已验证 Pixel 9 Pro / Android 17） | **免 Root、免 Xposed、免英国代理**在国内/海外双卡环境下解锁英国 VOXI（Vodafone UK `234-15`）原生 Wi-Fi Calling，支持开机配合 Shevery 静默恢复双卡配置、下拉磁贴一键切换「漫游飞行通话 / 双卡待机」以及国内授时与 204 校验修复 | [`.github/workflows/pixel-carrier-ims-voxi.yml`](./.github/workflows/pixel-carrier-ims-voxi.yml) |
 
 ## 目录结构
 
@@ -25,12 +25,13 @@
 mobile-fixed/
 ├── .github/
 │   └── workflows/                     # 按子项目拆分的 GitHub Actions 手动构建流水线
+├── CHANGELOG.md                       # 仓库与各子项目版本更新记录
 ├── dist/                              # 本地编译产物暂存目录（已被 .gitignore 忽略）
 ├── docs/
 │   └── project-structure.md           # 新增手机修复子项目的目录约定与补丁编写规范
 └── projects/
     └── pixel-voxi-wfc/                # Google Pixel 免 Root 解锁英国 VOXI Wi-Fi Calling 与国内双卡增强
-        ├── README.md                  # 子项目快速上手与日常操作手册
+        ├── README.md                  # 子项目快速上手、双 APK 选型与日常操作手册
         ├── docs/                      # 根因复盘、A/B 对照实验数据、权限原理与国内双卡增强说明
         ├── patches/                   # 上游源码自适应补丁脚本与基准 diff
         └── tools/                     # 本地 ADB 即时注入脚本与零 PF 英国出口对照测试工具
@@ -43,7 +44,7 @@ mobile-fixed/
 1. 打开本仓库 GitHub 页面的 **Actions** 标签页。
 2. 选择对应的工作流（例如 **Build Pixel Carrier IMS (VOXI Edition)**），点击右上角 **Run workflow**：
    - `upstream_ref`：默认填 `latest`，会自动查询上游 GitHub Releases 最新稳定版（排除 Draft 与 Pre-release）；也可指定具体 Tag（如 `3.9.1.r107.4312b5a9`）或分支。
-   - `build_variant`：默认 `both`，一次同时产出**共存版**（`io.github.vvb2060.ims.voxi`，无需卸载原版直接并存）和**原包名替换版**（`io.github.vvb2060.ims.mod`）。
+   - `build_variant`：默认 `both`，一次同时产出**共存版**（`io.github.vvb2060.ims.voxi`，无需卸载原版直接并存）和**原包名替换版**（`io.github.vvb2060.ims.mod`，卸载原版后只留一个图标）；也可按需单选 `coexist` 或 `replace`。
    - `publish_release`：勾选后除了上传 Workflow Artifacts 外，还会自动发布到本仓库的 GitHub Releases 页面供手机直接下载。
 3. 构建完成后，直接在当次 Action 运行页面底部的 **Artifacts** 下载签名好的 APK 安装即可。
 
@@ -58,5 +59,7 @@ mobile-fixed/
 
 ## 扩展阅读
 
+- [更新记录 (CHANGELOG.md)](./CHANGELOG.md)
 - [新增子项目与目录规范](./docs/project-structure.md)
+- [Pixel 回国必备：Shizuku / Shevery 免 Root 开源工具生态精选](./docs/shizuku-ecosystem-for-pixel-cn.md)
 - [Pixel 9 Pro 免 Root 拉起英国 VOXI Wi-Fi Calling 与国内双卡完整指南](./projects/pixel-voxi-wfc/README.md)

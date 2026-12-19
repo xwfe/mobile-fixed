@@ -1,0 +1,17 @@
+# 更新记录 (Changelog)
+
+所有日期均采用 `YYYY-MM-DD` 格式。
+
+## 2026-12-19
+
+### `projects/pixel-voxi-wfc` — 国内双卡增强与界面文案精简
+- **开机静默恢复配置（`BootAutoReapplier`）**：将重启后恢复逻辑升级至 `Application.onCreate()` 进程级 `Shizuku` Sticky 监听。手机重启且 Shevery/Shizuku 就绪后无需打开 App 界面即可在后台自动恢复双卡配置；自动跳过国内 `460` 非漫游卡的 `CarrierId` 瞬时切换，避免国内主力卡 5G 数据断流。
+- **下拉快捷磁贴「漫游飞行通话」（`RoamingVoWiFiTileService`）**：新增一键切换磁贴与特权 `AirplaneWfcController`。点亮时自动完成海外卡 QNS 解锁校验、开启飞行模式、保持/重开 Wi-Fi、国内 Wi-Fi 未过校验时自动补写 `.cn` `generate_204`、触发 `resetIms` 并实时轮询显示 `VoWiFi 已就绪`；关闭时一键退出飞行模式回到 `双卡待机`。
+- **国内授时修复（`ntp.aliyun.com`）**：在「附加」页新增一键切换阿里云 NTP 授时与一键恢复系统默认授时，解决国内重启后 `time.android.com` 同步超时导致时钟漂移及证书校验失败的问题。
+- **界面文案全面精简**：将新增开关、卡片说明与磁贴按钮全部收敛为与上游一致的一句话简短文案（`漫游飞行 VoWiFi`、`开机自动恢复配置`、`国内授时修复`、`漫游飞行通话`）。
+- **双变体 APK 说明与单元测试**：补充 `DualSimChinaHelperTest` 双卡识别单元测试，并在文档与 CI 发布说明中明确共存版与替换版两个 APK 的签名机制差异及选型建议。
+- **Shizuku 免 Root 开源生态指南**：新增 `docs/shizuku-ecosystem-for-pixel-cn.md`，整理 Pixel 回国常用的免 Root 开源工具组合（后台冻结、双向内录通话录音、开屏跳过、安装器接管、App Ops 权限审计与开源应用静默追新）。
+
+### `mobile-fixed` — 仓库初始化与 VOXI VoWiFi 免 Root 解锁方案归档
+- **多子项目仓库架构**：建立 `mobile-fixed` Monorepo 目录规范（`projects/`、`docs/`、`dist/` 与 `.github/workflows/` 手动构建工作流）。
+- **VOXI / Vodafone UK 免 Root 直连解锁**：完成英国出口零 PF `utun199` A/B 对照实测，确认 `ERR: 16377` 为漫游基站附着策略拦截而非出口 IP 限制；通过覆写 `qns.block_iwlan_in_international_roaming_without_wwan_bool = false` 及全 `null` 参数的 `setCarrierTestOverride` 安全热重载 QNS，实现飞行模式 + 普通宽带 Wi-Fi 下 6 秒直连拉起原生 Wi-Fi Calling。

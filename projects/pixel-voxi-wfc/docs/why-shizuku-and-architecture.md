@@ -58,7 +58,7 @@ if (persistent && isUserBuild() && !isSystemApp()) {
 }
 ```
 
-在未 Root 的正式版系统上，只有装在 `/system`、`/product` 等系统分区里的预装应用才能传 `persistent = true`（写入磁盘永久保存）；普通用户安装的 APK 只能传 `persistent = false`（保存在系统服务 `CarrierConfigLoader` 的内存数组 `mOverrideConfigs` 里）。只要手机不重启，怎么切飞行模式、怎么开关 SIM 卡它都一直在；一旦手机重启，内存清空，就需要配合 Shevery 再点一下恢复。
+在未 Root 的正式版系统上，只有装在 `/system`、`/product` 等系统分区里的预装应用才能传 `persistent = true`（写入磁盘永久保存）；普通用户安装的 APK 只能传 `persistent = false`（保存在系统服务 `CarrierConfigLoader` 的内存数组 `mOverrideConfigs` 里）。只要手机不重启，怎么切飞行模式、怎么开关 SIM 卡它都一直在；而一旦手机重启，内存清空，原本需要手动打开 App 再点一次——现在我们在定制版 APK 的 `Application.onCreate()` 中集成了 `BootAutoReapplier`，只要重启后 Shevery 自启连上，后台就会自动静默把双卡配置重刷回去，无需再手工操作。
 
 ## 社区里另外两类免 Root 开源方案有什么区别？
 

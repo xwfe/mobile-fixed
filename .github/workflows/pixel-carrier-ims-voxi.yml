@@ -143,7 +143,9 @@ jobs:
           cd upstream
           chmod +x gradlew
           python3 "${PATCHER}" .
+          git add -N app/src/
           git diff > "${GITHUB_WORKSPACE}/out-apks/applied-voxi-qns-${SAFE_TAG}.patch"
+          git reset
 
           # Run unit tests once after patching to guard against upstream regressions
           ./gradlew --no-daemon testDebugUnitTest
@@ -201,9 +203,10 @@ jobs:
           tag_name: pixel-voxi-wfc-${{ steps.resolve.outputs.safe_tag }}
           name: "Pixel Carrier IMS VOXI (${{ steps.resolve.outputs.resolved_ref }})"
           body: |
-            基于上游 `${{ inputs.upstream_repo }}` 稳定版 `${{ steps.resolve.outputs.resolved_ref }}` (`${{ env.UPSTREAM_SHA }}`) 自动打补丁编译。
+            基于上游 `${{ inputs.upstream_repo }}` 稳定版 `${{ steps.resolve.outputs.resolved_ref }}` (`${{ env.UPSTREAM_SHA }}`) 自动打补丁编译，集成漫游飞行 VoWiFi 解锁、开机自动恢复配置、下拉「漫游飞行通话」快捷磁贴及国内授时修复。
 
-            - **`carrier-ims-voxi-coexist-*.apk`** (`io.github.vvb2060.ims.voxi`)：可与原版 Carrier IMS 直接并存安装，无需卸载旧版。
-            - **`carrier-ims-mod-voxi-*.apk`** (`io.github.vvb2060.ims.mod`)：原包名替换版。
+            两个安装包功能代码完全相同，仅包名与桌面名不同（因 Android 签名校验机制禁止不同密钥直接覆盖同包名旧版，按需二选一即可）：
+            - **`carrier-ims-voxi-coexist-*.apk`** (`io.github.vvb2060.ims.voxi`，桌面名 `Carrier IMS VOXI`)：独立包名共存版，无需卸载原有 Carrier IMS 即可直接并存安装。
+            - **`carrier-ims-mod-voxi-*.apk`** (`io.github.vvb2060.ims.mod`，桌面名 `Carrier IMS`)：原包名替换版，卸载原版后安装可只保留单个图标。
           files: out-apks/*
           prerelease: false
