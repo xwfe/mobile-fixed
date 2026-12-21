@@ -22,6 +22,7 @@
 ## 子项目目录
 
 - `docs/`
+  - [QNS 机制详解、完整破局过程与跨机型 / 跨 eSIM 可行性矩阵](../../docs/qns-and-device-esim-compatibility.md)：通俗拆解 QNS 到底是什么、五步完整破局链条，以及不同手机品牌与全球主流海外 eSIM 的适用性对照表。
   - [排障复盘与根因拆解](./docs/root-cause-and-ab-test.md)：记录英国出口零 PF `utun199` A/B 对照实验、Vodafone `ERR: 16377` 与 `ERR: 24` 的真实含义、状态栏偶现漫游运营商名称的原因，以及 Android 17 QNS 源码中的三道机关。
   - [为什么依赖 Shizuku / Shevery](./docs/why-shizuku-and-architecture.md)：用通俗语言拆解 Android `MODIFY_PHONE_STATE` 与禁止 `shell` UID 直调的双重门禁、`startDelegateShellPermissionIdentity` 借壳原理，以及与同类开源方案的对比。
   - [国内双卡日常增强设计与使用指南](./docs/china-dual-sim-enhancements.md)：详解开机自动恢复配置、下拉「漫游飞行通话」磁贴与国内授时修复的实现机制。

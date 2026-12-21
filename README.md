@@ -60,6 +60,7 @@ mobile-fixed/
 ## 扩展阅读
 
 - [更新记录 (CHANGELOG.md)](./CHANGELOG.md)
-- [新增子项目与目录规范](./docs/project-structure.md)
+- [QNS 机制详解、完整破局过程与跨机型 / 跨 eSIM 可行性矩阵](./docs/qns-and-device-esim-compatibility.md)
 - [Pixel 回国必备：Shizuku / Shevery 免 Root 开源工具生态精选](./docs/shizuku-ecosystem-for-pixel-cn.md)
+- [新增子项目与目录规范](./docs/project-structure.md)
 - [Pixel 9 Pro 免 Root 拉起英国 VOXI Wi-Fi Calling 与国内双卡完整指南](./projects/pixel-voxi-wfc/README.md)

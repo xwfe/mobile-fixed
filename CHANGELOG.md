@@ -2,6 +2,11 @@
 
 所有日期均采用 `YYYY-MM-DD` 格式。
 
+## 2026-12-21
+
+### `docs` — QNS 机制详解、完整突破复盘与跨机型 / 跨 eSIM 可行性矩阵
+- **新增全景参考文档 `docs/qns-and-device-esim-compatibility.md`**：系统梳理 AOSP `QualifiedNetworksService` (`com.android.qns`) 在电话网络栈中的准入裁判机制、从 `ERR: 16377` 与本地 0 发包死锁到 6 秒免代理直连的五步完整破局链条，以及推广至其他手机（Pixel 全系、类原生安卓、小米 HyperOS、一加/OPPO/vivo/三星、iPhone）与其他国家/运营商 eSIM（Vodafone/Lebara 系、美卡 T-Mobile/Ultra/Tello 与港卡、giffgaff/EE/Three 锁归属国 IP 系）的二维可行性矩阵与自测鉴别方法。
+
 ## 2026-12-19
 
 ### `projects/pixel-voxi-wfc` — 国内双卡增强与界面文案精简
