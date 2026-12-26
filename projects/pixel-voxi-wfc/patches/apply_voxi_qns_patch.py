@@ -8,7 +8,10 @@ Adds Mainland China + Overseas Dual-SIM (e.g. China 5G SIM + UK VOXI eSIM) enhan
   4. Background Boot Auto-Reapplier (BootAutoReapplier): listens for Shevery/Shizuku binder on boot via Application.onCreate() and silently restores saved dual-SIM configs once per boot
   5. Quick Settings 1-Tap Tile (RoamingVoWiFiTileService + AirplaneWfcController): toggles Airplane Mode + Wi-Fi + QNS unlock + CN 204 heal + IMS reset for instant VoWiFi calling, and 1-tap return to Dual-SIM cellular standby
   6. Mainland China NTP Time Sync Fix (ntp.aliyun.com) in Extra Tools alongside Captive Portal Fix
-  7. Optional variant switching (--set-variant coexist | replace)
+  7. Indoor & Dual-SIM IMS registration stability (two-phase non-destructive registerIms avoiding 0ms resetIms collision,
+     explicit true/false CarrierConfig bundle writes so VoNR can be cleanly disabled indoors, ProvisioningManager + ImsMmTelManager
+     sync, live 5s foreground IMS status auto-refresh, and roaming non-airplane guidance)
+  8. Optional variant switching (--set-variant coexist | replace)
 """
 import argparse
 import re
@@ -266,6 +269,17 @@ object BootAutoReapplier {
         if (realSims.isEmpty()) return null
         return realSims.firstOrNull { !isChinaDomesticSim(it.mcc, it.iccId) }
             ?: realSims.first()
+    }
+
+    fun shouldAdviseAirplaneForRoamingRegister(
+        sim: SimSelection?,
+        airplaneModeOn: Boolean,
+        hasDomesticChinaSim: Boolean,
+        isNetworkRoaming: Boolean,
+    ): Boolean {
+        if (sim == null || sim.subId < 0 || airplaneModeOn) return false
+        if (isChinaDomesticSim(sim.mcc, sim.iccId)) return false
+        return isNetworkRoaming || hasDomesticChinaSim
     }
 
     suspend fun triggerIfNeeded(
@@ -862,6 +876,60 @@ class DualSimChinaHelperTest {
         val placeholder = SimSelection(-1, "", "", -1, "All SIM")
         assertNull(BootAutoReapplier.selectTargetRoamingSim(listOf(placeholder)))
     }
+
+    @Test
+    fun advisesAirplaneModeOnlyForOverseasRoamingRegisterWithoutAirplane() {
+        val chinaSim = SimSelection(
+            subId = 1,
+            displayName = "China Telecom",
+            carrierName = "CT",
+            simSlotIndex = 0,
+            mcc = "460",
+            mnc = "11",
+            iccId = "89860312345",
+        )
+        val voxiSim = SimSelection(
+            subId = 9,
+            displayName = "VOXI",
+            carrierName = "Vodafone UK",
+            simSlotIndex = 1,
+            mcc = "234",
+            mnc = "15",
+            iccId = "8944109876",
+        )
+        assertTrue(
+            BootAutoReapplier.shouldAdviseAirplaneForRoamingRegister(
+                sim = voxiSim,
+                airplaneModeOn = false,
+                hasDomesticChinaSim = true,
+                isNetworkRoaming = false,
+            )
+        )
+        assertFalse(
+            BootAutoReapplier.shouldAdviseAirplaneForRoamingRegister(
+                sim = voxiSim,
+                airplaneModeOn = true,
+                hasDomesticChinaSim = true,
+                isNetworkRoaming = false,
+            )
+        )
+        assertFalse(
+            BootAutoReapplier.shouldAdviseAirplaneForRoamingRegister(
+                sim = chinaSim,
+                airplaneModeOn = false,
+                hasDomesticChinaSim = true,
+                isNetworkRoaming = false,
+            )
+        )
+        assertFalse(
+            BootAutoReapplier.shouldAdviseAirplaneForRoamingRegister(
+                sim = voxiSim,
+                airplaneModeOn = false,
+                hasDomesticChinaSim = false,
+                isNetworkRoaming = false,
+            )
+        )
+    }
 }
 """
     (repo / "app/src/test/java/io/github/vvb2060/ims/DualSimChinaHelperTest.kt").write_text(
@@ -1326,8 +1394,21 @@ class RoamingVoWiFiTileService : BaseSimTileService() {
 
             if (targetSim != null) {
                 updateTileState(Tile.STATE_ACTIVE, getString(R.string.qs_voxi_sub_registering))
+                // Phase 1: allow natural QNS/IWLAN ePDG handshake after Wi-Fi validation without tearing it down
+                for (settle in 0 until 3) {
+                    if (ShizukuProvider.readImsRegistrationStatus(applicationContext, targetSim.subId) == true) {
+                        updateTileState(Tile.STATE_ACTIVE, getString(R.string.qs_voxi_sub_ready))
+                        return
+                    }
+                    delay(1_200L)
+                }
+                if (ShizukuProvider.readImsRegistrationStatus(applicationContext, targetSim.subId) == true) {
+                    updateTileState(Tile.STATE_ACTIVE, getString(R.string.qs_voxi_sub_ready))
+                    return
+                }
+                // Phase 2: fallback hard reset + 15s ePDG registration poll
                 ShizukuProvider.restartImsRegistration(applicationContext, targetSim.subId)
-                for (poll in 0 until 8) {
+                for (poll in 0 until 10) {
                     delay(1_500L)
                     if (ShizukuProvider.readImsRegistrationStatus(applicationContext, targetSim.subId) == true) {
                         updateTileState(Tile.STATE_ACTIVE, getString(R.string.qs_voxi_sub_ready))
@@ -1381,6 +1462,7 @@ def patch_strings(repo: Path) -> None:
         "ntp_fix_success": "Switched NTP to %s",
         "ntp_restore_success": "Default NTP restored",
         "ntp_fix_failed": "NTP fix failed: %s",
+        "ims_register_roaming_need_airplane": "Roaming tower may block IMS; enable Roaming VoWiFi tile first",
     }
 
     zh_strings = {
@@ -1416,6 +1498,7 @@ def patch_strings(repo: Path) -> None:
         "ntp_fix_success": "已切换为 %s",
         "ntp_restore_success": "已恢复系统默认授时",
         "ntp_fix_failed": "授时设置失败：%s",
+        "ims_register_roaming_need_airplane": "海外卡挂漫游基站易被拦截，请开启「漫游飞行通话」磁贴后再试",
     }
     for rel_path, table in (
         ("app/src/main/res/values/strings.xml", en_strings),
@@ -1520,6 +1603,122 @@ def patch_view_model_and_activity(repo: Path) -> None:
         }
     }"""
     vm = must_replace(vm, old_maybe_restore, new_maybe_restore, "MainViewModel.delegateBootRestore")
+
+    old_retry_consts = """        private const val IMS_REGISTER_RETRY_COUNT = 4
+        private const val IMS_REGISTER_RETRY_DELAY_MS = 2_000L"""
+    new_retry_consts = """        private const val IMS_REGISTER_SETTLE_RETRY_COUNT = 3
+        private const val IMS_REGISTER_SETTLE_DELAY_MS = 1_200L
+        private const val IMS_REGISTER_RETRY_COUNT = 10
+        private const val IMS_REGISTER_RETRY_DELAY_MS = 1_500L"""
+    vm = must_replace(vm, old_retry_consts, new_retry_consts, "MainViewModel.imsRetryConsts")
+
+    old_register_ims = """    suspend fun registerIms(subId: Int): ImsRegisterResult {
+        if (subId < 0) return ImsRegisterResult(null, "invalid subId")
+        val resultMsg = ShizukuProvider.restartImsRegistration(application, subId)
+        if (resultMsg != null) {
+            toast(application.getString(R.string.ims_restart_failed, resultMsg), false)
+            return ImsRegisterResult(null, resultMsg)
+        }
+        val status = waitForImsRegistrationStatus(subId)
+        when (status) {
+            true -> toast(application.getString(R.string.ims_register_success))
+            false -> toast(application.getString(R.string.ims_register_pending), false)
+            null -> toast(application.getString(R.string.ims_register_unknown), false)
+        }
+        return ImsRegisterResult(status, null)
+    }
+
+    private suspend fun waitForImsRegistrationStatus(subId: Int): Boolean? {
+        var lastStatus: Boolean? = null
+        repeat(IMS_REGISTER_RETRY_COUNT) {
+            delay(IMS_REGISTER_RETRY_DELAY_MS)
+            val status = readImsRegistrationStatus(subId)
+            lastStatus = status
+            if (status == true) return true
+        }
+        return lastStatus
+    }"""
+
+    new_register_ims = """    suspend fun registerIms(subId: Int): ImsRegisterResult {
+        if (subId < 0) return ImsRegisterResult(null, "invalid subId")
+        // Phase 1: after overrideConfig broadcasts ACTION_CARRIER_CONFIG_CHANGED, ImsResolver & modem
+        // start attaching the IMS PDN / ePDG session. Wait up to 3.6s first so we do not tear down
+        // an in-progress SIP REGISTER handshake with an immediate 0ms resetIms(slotIndex) collision.
+        if (readImsRegistrationStatus(subId) == true) {
+            toast(application.getString(R.string.ims_register_success))
+            return ImsRegisterResult(true, null)
+        }
+        val settledStatus = waitForImsRegistrationStatus(
+            subId = subId,
+            retries = IMS_REGISTER_SETTLE_RETRY_COUNT,
+            delayMs = IMS_REGISTER_SETTLE_DELAY_MS,
+        )
+        if (settledStatus == true) {
+            toast(application.getString(R.string.ims_register_success))
+            return ImsRegisterResult(true, null)
+        }
+
+        // Phase 2: still unregistered after natural settle -> trigger hard IMS stack reset and poll up to 15s
+        // to accommodate weak indoor cellular VoLTE/VoNR PDN setup and cross-border VoWiFi ePDG IKEv2 handshakes.
+        val resultMsg = ShizukuProvider.restartImsRegistration(application, subId)
+        if (resultMsg != null) {
+            toast(application.getString(R.string.ims_restart_failed, resultMsg), false)
+            return ImsRegisterResult(null, resultMsg)
+        }
+        val status = waitForImsRegistrationStatus(
+            subId = subId,
+            retries = IMS_REGISTER_RETRY_COUNT,
+            delayMs = IMS_REGISTER_RETRY_DELAY_MS,
+        )
+        when (status) {
+            true -> toast(application.getString(R.string.ims_register_success))
+            false -> {
+                if (shouldShowRoamingAirplaneAdvice(subId)) {
+                    toast(application.getString(R.string.ims_register_roaming_need_airplane), false)
+                } else {
+                    toast(application.getString(R.string.ims_register_pending), false)
+                }
+            }
+            null -> toast(application.getString(R.string.ims_register_unknown), false)
+        }
+        return ImsRegisterResult(status, null)
+    }
+
+    private fun shouldShowRoamingAirplaneAdvice(subId: Int): Boolean {
+        val sims = _allSimList.value.filter { it.subId >= 0 }
+        val targetSim = sims.firstOrNull { it.subId == subId } ?: return false
+        val airplaneOn = runCatching {
+            Settings.Global.getInt(application.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) == 1
+        }.getOrDefault(false)
+        val hasDomesticChinaSim = sims.any { BootAutoReapplier.isChinaDomesticSim(it.mcc, it.iccId) }
+        val isRoaming = runCatching {
+            application.getSystemService(TelephonyManager::class.java)
+                ?.createForSubscriptionId(subId)
+                ?.isNetworkRoaming == true
+        }.getOrDefault(false)
+        return BootAutoReapplier.shouldAdviseAirplaneForRoamingRegister(
+            sim = targetSim,
+            airplaneModeOn = airplaneOn,
+            hasDomesticChinaSim = hasDomesticChinaSim,
+            isNetworkRoaming = isRoaming,
+        )
+    }
+
+    private suspend fun waitForImsRegistrationStatus(
+        subId: Int,
+        retries: Int = IMS_REGISTER_RETRY_COUNT,
+        delayMs: Long = IMS_REGISTER_RETRY_DELAY_MS,
+    ): Boolean? {
+        var lastStatus: Boolean? = null
+        repeat(retries) {
+            delay(delayMs)
+            val status = readImsRegistrationStatus(subId)
+            lastStatus = status
+            if (status == true) return true
+        }
+        return lastStatus
+    }"""
+    vm = must_replace(vm, old_register_ims, new_register_ims, "MainViewModel.twoPhaseRegisterIms")
     vm_path.write_text(vm, encoding="utf-8")
 
     act_path = repo / "app/src/main/java/io/github/vvb2060/ims/ui/MainActivity.kt"
@@ -1583,12 +1782,72 @@ def patch_view_model_and_activity(repo: Path) -> None:
                 },
             )"""
     act = must_replace(act, qs_anchor, qs_addition, "MainActivity.qsRoamingButton")
+    act = must_replace(
+        act,
+        "import androidx.lifecycle.compose.collectAsStateWithLifecycle",
+        "import androidx.lifecycle.Lifecycle\nimport androidx.lifecycle.compose.collectAsStateWithLifecycle",
+        "MainActivity.importLifecycle",
+    )
+    act = must_replace(
+        act,
+        "import kotlinx.coroutines.Job",
+        "import kotlinx.coroutines.Job\nimport kotlinx.coroutines.delay",
+        "MainActivity.importDelay",
+    )
+    ims_poll_anchor = """                allSimList.filter { it.subId >= 0 }.forEach { sim ->
+                    imsRegistrationStatusMap[sim.subId] =
+                        if (shizukuStatus == ShizukuStatus.READY) {
+                            viewModel.readImsRegistrationStatus(sim.subId)
+                        } else {
+                            null
+                        }
+                }
+            }
+        }"""
+    ims_poll_addition = ims_poll_anchor + """
+        LaunchedEffect(selectedTab, selectedSim?.subId, shizukuStatus, applyingConfiguration) {
+            if (selectedTab != MainTab.IMS || shizukuStatus != ShizukuStatus.READY || applyingConfiguration) {
+                return@LaunchedEffect
+            }
+            while (true) {
+                delay(5_000L)
+                if (!this@MainActivity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    continue
+                }
+                if (applyingConfiguration) continue
+                val currentSelected = selectedSim ?: continue
+                if (currentSelected.subId >= 0) {
+                    if (imsRegistrationLoadingMap[currentSelected.subId] != true) {
+                        imsRegistrationStatusMap[currentSelected.subId] =
+                            viewModel.readImsRegistrationStatus(currentSelected.subId)
+                    }
+                } else {
+                    allSimList.filter { it.subId >= 0 }.forEach { sim ->
+                        if (imsRegistrationLoadingMap[sim.subId] != true) {
+                            imsRegistrationStatusMap[sim.subId] =
+                                viewModel.readImsRegistrationStatus(sim.subId)
+                        }
+                    }
+                }
+            }
+        }"""
+    act = must_replace(act, ims_poll_anchor, ims_poll_addition, "MainActivity.liveImsStatusPoll")
     act_path.write_text(act, encoding="utf-8")
 
 
 def patch_ims_modifier(repo: Path) -> None:
     p = repo / "app/src/main/java/io/github/vvb2060/ims/privileged/ImsModifier.kt"
     s = p.read_text(encoding="utf-8")
+    s = must_replace(
+        s,
+        "import android.telephony.TelephonyManager",
+        "import android.telephony.TelephonyManager\n"
+        "import android.telephony.ims.ImsManager\n"
+        "import android.telephony.ims.ImsMmTelManager\n"
+        "import android.telephony.ims.feature.MmTelFeature\n"
+        "import android.telephony.ims.stub.ImsRegistrationImplBase",
+        "ImsModifier.imsImports",
+    )
     s = must_replace(
         s,
         'private const val BUNDLE_COUNTRY_MNC_HINT = "country_mnc_hint"',
@@ -1603,20 +1862,127 @@ def patch_ims_modifier(repo: Path) -> None:
         "            enableShow4GForLTE: Boolean,\n            enableVoWiFiRoamingAirplane: Boolean = true,\n        ): Bundle {",
         "ImsModifier.buildBundleSig",
     )
-    s = must_replace(
-        s,
-        '                bundle.putInt("wfc_spn_format_idx_int", 6)\n            }',
-        '                bundle.putInt("wfc_spn_format_idx_int", 6)\n'
-        "                if (enableVoWiFiRoamingAirplane) {\n"
-        "                    bundle.putBoolean(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN, false)\n"
-        "                    bundle.putBoolean(KEY_QNS_SUPPORT_WFC_AIRPLANE, true)\n"
-        '                    bundle.putBoolean("carrier_wfc_ims_roaming_available_bool", true)\n'
-        '                    bundle.putBoolean("carrier_default_wfc_ims_roaming_enabled_bool", true)\n'
-        '                    bundle.putInt("carrier_default_wfc_ims_roaming_mode_int", 2)\n'
-        "                }\n"
-        "            }",
-        "ImsModifier.vowifiKeys",
-    )
+
+    old_feature_blocks = """            // VoLTE 配置
+            if (enableVoLTE) {
+                bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_VOLTE_AVAILABLE_BOOL, true)
+                bundle.putBoolean(CarrierConfigManager.KEY_EDITABLE_ENHANCED_4G_LTE_BOOL, true)
+                bundle.putBoolean(CarrierConfigManager.KEY_HIDE_ENHANCED_4G_LTE_BOOL, false)
+                bundle.putBoolean(CarrierConfigManager.KEY_HIDE_LTE_PLUS_DATA_ICON_BOOL, false)
+            }
+
+            // LTE 显示为 4G
+            if (enableShow4GForLTE) {
+                bundle.putBoolean("show_4g_for_lte_data_icon_bool", true)
+            }
+
+            // VT (视频通话) 配置
+            if (enableVT) {
+                bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_VT_AVAILABLE_BOOL, true)
+            }
+
+            // UT 补充服务配置
+            if (enableUT) {
+                bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_SUPPORTS_SS_OVER_UT_BOOL, true)
+            }
+
+            // 跨 SIM 通话配置
+            if (enableCrossSIM) {
+                bundle.putBoolean(
+                    CarrierConfigManager.KEY_CARRIER_CROSS_SIM_IMS_AVAILABLE_BOOL,
+                    true
+                )
+                bundle.putBoolean(
+                    CarrierConfigManager.KEY_ENABLE_CROSS_SIM_CALLING_ON_OPPORTUNISTIC_DATA_BOOL,
+                    true
+                )
+            }
+
+            // VoWiFi 配置
+            if (enableVoWiFi) {
+                bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_WFC_IMS_AVAILABLE_BOOL, true)
+                bundle.putBoolean(
+                    CarrierConfigManager.KEY_CARRIER_WFC_SUPPORTS_WIFI_ONLY_BOOL,
+                    true
+                )
+                bundle.putBoolean(CarrierConfigManager.KEY_EDITABLE_WFC_MODE_BOOL, true)
+                bundle.putBoolean(CarrierConfigManager.KEY_EDITABLE_WFC_ROAMING_MODE_BOOL, true)
+                // KEY_SHOW_WIFI_CALLING_ICON_IN_STATUS_BAR_BOOL
+                bundle.putBoolean("show_wifi_calling_icon_in_status_bar_bool", true)
+                // KEY_WFC_SPN_FORMAT_IDX_INT
+                bundle.putInt("wfc_spn_format_idx_int", 6)
+            }
+
+            // VoNR (5G 语音) 配置
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                if (enableVoNR) {
+                    bundle.putBoolean(CarrierConfigManager.KEY_VONR_ENABLED_BOOL, true)
+                    bundle.putBoolean(CarrierConfigManager.KEY_VONR_SETTING_VISIBILITY_BOOL, true)
+                }
+            }"""
+
+    new_feature_blocks = """            // 旁路运营商 OMADM / Entitlement Provisioning 门控，防止室内弱信号或未认证运营商卡在等待激活校验
+            bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_VOLTE_PROVISIONING_REQUIRED_BOOL, false)
+            bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_UT_PROVISIONING_REQUIRED_BOOL, false)
+
+            // VoLTE 配置（显式写入 true/false，修复 CarrierConfigLoader.overrideConfig putAll 合并导致关闭开关不生效的问题）
+            bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_VOLTE_AVAILABLE_BOOL, enableVoLTE)
+            bundle.putBoolean("carrier_default_volte_switch_on_bool", enableVoLTE)
+            if (enableVoLTE) {
+                bundle.putBoolean(CarrierConfigManager.KEY_EDITABLE_ENHANCED_4G_LTE_BOOL, true)
+                bundle.putBoolean(CarrierConfigManager.KEY_HIDE_ENHANCED_4G_LTE_BOOL, false)
+                bundle.putBoolean(CarrierConfigManager.KEY_HIDE_LTE_PLUS_DATA_ICON_BOOL, false)
+            }
+
+            // LTE 显示为 4G
+            bundle.putBoolean("show_4g_for_lte_data_icon_bool", enableShow4GForLTE)
+
+            // VT (视频通话) 配置
+            bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_VT_AVAILABLE_BOOL, enableVT)
+
+            // UT 补充服务配置
+            bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_SUPPORTS_SS_OVER_UT_BOOL, enableUT)
+
+            // 跨 SIM 通话配置
+            bundle.putBoolean(
+                CarrierConfigManager.KEY_CARRIER_CROSS_SIM_IMS_AVAILABLE_BOOL,
+                enableCrossSIM
+            )
+            bundle.putBoolean(
+                CarrierConfigManager.KEY_ENABLE_CROSS_SIM_CALLING_ON_OPPORTUNISTIC_DATA_BOOL,
+                enableCrossSIM
+            )
+
+            // VoWiFi 配置
+            bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_WFC_IMS_AVAILABLE_BOOL, enableVoWiFi)
+            bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_DEFAULT_WFC_IMS_ENABLED_BOOL, enableVoWiFi)
+            bundle.putBoolean(
+                CarrierConfigManager.KEY_CARRIER_WFC_SUPPORTS_WIFI_ONLY_BOOL,
+                enableVoWiFi
+            )
+            if (enableVoWiFi) {
+                bundle.putBoolean(CarrierConfigManager.KEY_EDITABLE_WFC_MODE_BOOL, true)
+                bundle.putBoolean(CarrierConfigManager.KEY_EDITABLE_WFC_ROAMING_MODE_BOOL, true)
+                bundle.putBoolean("show_wifi_calling_icon_in_status_bar_bool", true)
+                bundle.putInt("wfc_spn_format_idx_int", 6)
+                if (enableVoWiFiRoamingAirplane) {
+                    bundle.putBoolean(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN, false)
+                    bundle.putBoolean(KEY_QNS_SUPPORT_WFC_AIRPLANE, true)
+                    bundle.putBoolean("carrier_wfc_ims_roaming_available_bool", true)
+                    bundle.putBoolean("carrier_default_wfc_ims_roaming_enabled_bool", true)
+                    bundle.putInt(CarrierConfigManager.KEY_CARRIER_DEFAULT_WFC_IMS_ROAMING_MODE_INT, 2)
+                } else {
+                    bundle.putBoolean(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN, true)
+                }
+            }
+
+            // VoNR (5G 语音) 配置：显式写入 false 可在室内 5G SA 弱信号时彻底关停 VoNR，稳定锚定 4G VoLTE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                bundle.putBoolean(CarrierConfigManager.KEY_VONR_ENABLED_BOOL, enableVoNR)
+                bundle.putBoolean(CarrierConfigManager.KEY_VONR_ON_BY_DEFAULT_BOOL, enableVoNR)
+                bundle.putBoolean(CarrierConfigManager.KEY_VONR_SETTING_VISIBILITY_BOOL, true)
+            }"""
+    s = must_replace(s, old_feature_blocks, new_feature_blocks, "ImsModifier.explicitFeatureBlocks")
 
     old_loop = """            for (subId in subIds) {
                 val values = baseValues?.let { PersistableBundle(it) }
@@ -1652,10 +2018,15 @@ def patch_ims_modifier(repo: Path) -> None:
                 )
                 if (reset) {
                     clearCarrierTestOverride(subId)
-                } else if (!countryMccOverride.isNullOrBlank()) {
-                    applyCarrierTestMccOverride(subId, countryMccOverride, countryMncHint)
-                } else if (wantsQnsUnblock && !alreadyUnblocked) {
-                    reloadQnsCarrierIdSafely(cm, subId, values, preferPersistent)
+                } else {
+                    if (!countryMccOverride.isNullOrBlank()) {
+                        applyCarrierTestMccOverride(subId, countryMccOverride, countryMncHint)
+                    } else if (wantsQnsUnblock && !alreadyUnblocked) {
+                        reloadQnsCarrierIdSafely(cm, subId, values, preferPersistent)
+                    }
+                    if (values != null) {
+                        syncImsUserSettingsSafely(subId, values)
+                    }
                 }
             }"""
     s = must_replace(s, old_loop, new_loop, "ImsModifier.overrideLoop")
@@ -1700,6 +2071,89 @@ def patch_ims_modifier(repo: Path) -> None:
             null,
             null
         )
+    }
+
+    private fun syncImsUserSettingsSafely(subId: Int, values: PersistableBundle) {
+        val imsManager = runCatching { context.getSystemService(ImsManager::class.java) }.getOrNull() ?: return
+        val volteEnabled = values.getBoolean(CarrierConfigManager.KEY_CARRIER_VOLTE_AVAILABLE_BOOL, true)
+        val vowifiEnabled = values.getBoolean(CarrierConfigManager.KEY_CARRIER_WFC_IMS_AVAILABLE_BOOL, true)
+        val vtEnabled = values.getBoolean(CarrierConfigManager.KEY_CARRIER_VT_AVAILABLE_BOOL, true)
+        val vonrEnabled = values.getBoolean(CarrierConfigManager.KEY_VONR_ENABLED_BOOL, true)
+        val roamingWfcAllowed = values.containsKey(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN) &&
+            !values.getBoolean(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN, true)
+
+        runCatching {
+            val pm = imsManager.getProvisioningManager(subId)
+            val voiceCap = MmTelFeature.MmTelCapabilities.CAPABILITY_TYPE_VOICE
+            if (volteEnabled) {
+                runCatching {
+                    pm.setProvisioningStatusForCapability(
+                        voiceCap,
+                        ImsRegistrationImplBase.REGISTRATION_TECH_LTE,
+                        true
+                    )
+                }
+            }
+            if (vowifiEnabled) {
+                runCatching {
+                    pm.setProvisioningStatusForCapability(
+                        voiceCap,
+                        ImsRegistrationImplBase.REGISTRATION_TECH_IWLAN,
+                        true
+                    )
+                }
+            }
+            runCatching {
+                pm.setProvisioningStatusForCapability(
+                    voiceCap,
+                    ImsRegistrationImplBase.REGISTRATION_TECH_NR,
+                    vonrEnabled
+                )
+            }
+        }.onFailure { Log.w(TAG, "syncImsUserSettingsSafely: ProvisioningManager sync skipped for subId=$subId", it) }
+
+        runCatching {
+            val mmTel = imsManager.getImsMmTelManager(subId)
+            val boolType = Boolean::class.javaPrimitiveType
+            val intType = Int::class.javaPrimitiveType
+            if (volteEnabled) {
+                runCatching {
+                    mmTel.javaClass.getMethod("setAdvancedCallingSettingEnabled", boolType)
+                        .invoke(mmTel, true)
+                }
+            }
+            if (vtEnabled && volteEnabled) {
+                runCatching {
+                    mmTel.javaClass.getMethod("setVtSettingEnabled", boolType)
+                        .invoke(mmTel, true)
+                }
+            }
+            if (vowifiEnabled) {
+                runCatching {
+                    mmTel.javaClass.getMethod("setVoWiFiSettingEnabled", boolType)
+                        .invoke(mmTel, true)
+                }
+                if (roamingWfcAllowed) {
+                    runCatching {
+                        mmTel.javaClass.getMethod("setVoWiFiRoamingSettingEnabled", boolType)
+                            .invoke(mmTel, true)
+                    }
+                    val mccmnc = resolveActiveSubscriptionMccMnc(subId).orEmpty()
+                    if (!mccmnc.startsWith("460")) {
+                        runCatching {
+                            mmTel.javaClass.getMethod("setVoWiFiRoamingModeSetting", intType)
+                                .invoke(mmTel, ImsMmTelManager.WIFI_MODE_WIFI_PREFERRED)
+                        }
+                    }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                runCatching {
+                    mmTel.javaClass.getMethod("setVoNRSettingEnabled", boolType)
+                        .invoke(mmTel, vonrEnabled)
+                }
+            }
+        }.onFailure { Log.w(TAG, "syncImsUserSettingsSafely: ImsMmTelManager sync skipped for subId=$subId", it) }
     }
 
     @Throws(Exception::class)

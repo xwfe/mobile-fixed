@@ -2,6 +2,17 @@
 
 所有日期均采用 `YYYY-MM-DD` 格式。
 
+## 2026-12-26
+
+### `projects/pixel-voxi-wfc` — 室内弱信号与双卡 IMS 注册稳定性重构
+- **两阶段无损注册状态机（消除 `0ms` 双重重置冲撞）**：修复上游点按「IMS 注册状态」及快捷磁贴时在 `overrideConfig` 广播 `ACTION_CARRIER_CONFIG_CHANGED` 后 `0ms` 立即调用 `ITelephony.resetIms(slotIndex)` 掐断基带正在建立的 `ims` PDN / ePDG 握手、触发 T3396/SIP 退避定时器的缺陷。改为**第一阶段 3.6 秒自然收敛等待**（已自动注册则直接完成，不打断基带），**第二阶段仅在未收敛时执行 `resetIms` 并轮询最长 15 秒**，适配室内弱信号蜂窝承载建立（8–14s）与跨国 ePDG 隧道握手（8–13s）。
+- **修复 `PersistableBundle.putAll` 合并导致室内关不掉 `VoNR` 的缺陷**：上游 `ImsModifier.buildBundle` 仅在 `if (enableXxx)` 为真时写入布尔项、关闭时漏写 `false`，导致 AOSP `CarrierConfigLoader.overrideConfig` 内存合并保留旧 `true`。现对 `VoLTE`、`VoWiFi`、`VoNR`、`VT`、`UT`、`CrossSIM`、`漫游飞行 VoWiFi` 等所有开关显式写入 `true/false`，使室内 5G SA（`n78`）边缘信号下关闭 `VoNR` 后能真正回落并稳定锚定低频 4G LTE `VoLTE`。
+- **旁路 Provisioning 门控并同步系统级用户开关（`syncImsUserSettingsSafely`）**：补齐 `KEY_CARRIER_VOLTE_PROVISIONING_REQUIRED_BOOL = false`、`KEY_CARRIER_UT_PROVISIONING_REQUIRED_BOOL = false` 与默认开关项，并在特权委托期内同步 `ProvisioningManager`（`LTE`/`IWLAN`/`NR` 语音能力激活态）与 `ImsMmTelManager`（`setAdvancedCallingSettingEnabled`、`setVoWiFiSettingEnabled`、`setVoWiFiRoamingSettingEnabled`、`setVoNRSettingEnabled`）。
+- **前台实时状态自动回写与漫游未开飞行精准提示**：在 `IMS` 页新增前台 `RESUMED` 态每 5 秒自动刷新注册状态，避免后台延后 2–3 秒注册成功后界面开关仍卡在关闭；海外卡在未开启飞行模式时注册失败则精准提示开启「漫游飞行通话」磁贴，并补充第 4 项单元测试（`DualSimChinaHelperTest`）。
+
+### `ci` — 修复 GitHub Actions `sdkmanager` 废弃 `tools` 包构建报错
+- **移除过时的 `android-actions/setup-android@v3`**：Ubuntu 24.04 Runner 预装 `cmdline-tools 16.0` 已彻底移除古早 `tools` 包名，导致 `setup-android@v3` 报错退出。现改为直接使用预装 `$ANDROID_SDK_ROOT` 搭配 `sdkmanager` 按需安装 `platforms;android-36` 与 `build-tools;35.0.0`。
+
 ## 2026-12-21
 
 ### `docs` — QNS 机制详解、完整突破复盘与跨机型 / 跨 eSIM 可行性矩阵
