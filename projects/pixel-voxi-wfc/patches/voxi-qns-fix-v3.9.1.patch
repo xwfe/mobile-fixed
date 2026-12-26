@@ -64,10 +64,10 @@ index 508857a..d7619b1 100644
      override fun onTerminate() {
 diff --git a/app/src/main/java/io/github/vvb2060/ims/BootAutoReapplier.kt b/app/src/main/java/io/github/vvb2060/ims/BootAutoReapplier.kt
 new file mode 100644
-index 0000000..3fcce39
+index 0000000..78d46ea
 --- /dev/null
 +++ b/app/src/main/java/io/github/vvb2060/ims/BootAutoReapplier.kt
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,415 @@
 +package io.github.vvb2060.ims
 +
 +import android.app.Application
@@ -203,6 +203,18 @@ index 0000000..3fcce39
 +        if (sim == null || sim.subId < 0 || airplaneModeOn) return false
 +        if (isChinaDomesticSim(sim.mcc, sim.iccId)) return false
 +        return isNetworkRoaming || hasDomesticChinaSim
++    }
++
++    fun sanitizeApnTypeForCarrier(mccRaw: String, apnRaw: String, requestedType: String): String {
++        val mcc = mccRaw.filter { it.isDigit() }.take(3)
++        val apn = apnRaw.trim().lowercase(Locale.US)
++        if (mcc == "460" && apn != "ims") {
++            val parts = requestedType.split(",")
++                .map { it.trim() }
++                .filter { it.isNotBlank() && !it.equals("ims", ignoreCase = true) }
++            return if (parts.isEmpty()) "default,supl,hipri,fota,cbs" else parts.joinToString(",")
++        }
++        return requestedType.trim().ifBlank { "default,supl,ims" }
 +    }
 +
 +    suspend fun triggerIfNeeded(
@@ -714,6 +726,78 @@ index 0000000..18f40cf
 +        finish(Activity.RESULT_OK, result)
 +    }
 +}
+diff --git a/app/src/main/java/io/github/vvb2060/ims/privileged/ApnModifier.kt b/app/src/main/java/io/github/vvb2060/ims/privileged/ApnModifier.kt
+index a2f1346..6c9f86d 100644
+--- a/app/src/main/java/io/github/vvb2060/ims/privileged/ApnModifier.kt
++++ b/app/src/main/java/io/github/vvb2060/ims/privileged/ApnModifier.kt
+@@ -11,6 +11,7 @@ import android.os.ServiceManager
+ import android.provider.Telephony
+ import android.system.Os
+ import android.util.Log
++import io.github.vvb2060.ims.BootAutoReapplier
+ import rikka.shizuku.ShizukuBinderWrapper
+ 
+ class ApnModifier : Instrumentation() {
+@@ -70,7 +71,9 @@ class ApnModifier : Instrumentation() {
+         val subId = arguments.getInt(BUNDLE_SELECT_SIM_ID, -1)
+         val name = arguments.getString(BUNDLE_NAME).orEmpty().trim()
+         val apn = arguments.getString(BUNDLE_APN).orEmpty().trim()
+-        val type = arguments.getString(BUNDLE_TYPE).orEmpty().trim().ifBlank { "default,supl,ims" }
++        val rawType = arguments.getString(BUNDLE_TYPE).orEmpty()
++        val mccEarly = arguments.getString(BUNDLE_MCC).orEmpty()
++        val type = BootAutoReapplier.sanitizeApnTypeForCarrier(mccEarly, apn, rawType)
+         val mcc = arguments.getString(BUNDLE_MCC).orEmpty().filter { it.isDigit() }.take(3)
+         val mnc = arguments.getString(BUNDLE_MNC).orEmpty().filter { it.isDigit() }.take(3)
+         require(subId >= 0) { "invalid subId" }
+@@ -95,6 +98,9 @@ class ApnModifier : Instrumentation() {
+         }
+ 
+         val existingId = findExistingApnId(subId, numeric, apn, type)
++            ?: if (mcc == "460" && !apn.equals("ims", ignoreCase = true)) {
++                findExistingApnId(subId, numeric, apn, "default,supl,ims")
++            } else null
+         val apnId = if (existingId != null) {
+             val updated = context.contentResolver.update(
+                 Uri.withAppendedPath(APN_URI, existingId.toString()),
+@@ -124,7 +130,37 @@ class ApnModifier : Instrumentation() {
+         if (preferredUpdated <= 0) {
+             throw IllegalStateException("set preferred APN failed")
+         }
+-        Log.i(TAG, "APN inserted for subId=$subId id=$apnId name=$name apn=$apn")
++        Log.i(TAG, "APN inserted for subId=$subId id=$apnId name=$name apn=$apn type=$type")
++        if (mcc == "460" && !apn.equals("ims", ignoreCase = true)) {
++            ensureDedicatedDomesticImsApn(subId, mcc, mnc, numeric)
++        }
++    }
++
++    private fun ensureDedicatedDomesticImsApn(subId: Int, mcc: String, mnc: String, numeric: String) {
++        val existingIms = findExistingApnId(subId, numeric, "ims", "ims")
++        val imsValues = ContentValues().apply {
++            put("name", "IMS")
++            put("apn", "ims")
++            put("type", "ims")
++            put("mcc", mcc)
++            put("mnc", mnc)
++            put("numeric", numeric)
++            put("protocol", "IPV4V6")
++            put("roaming_protocol", "IPV4V6")
++            put("carrier_enabled", 1)
++            put("edited", 1)
++            put("sub_id", subId)
++        }
++        runCatching {
++            if (existingIms != null) {
++                context.contentResolver.update(
++                    Uri.withAppendedPath(APN_URI, existingIms.toString()),
++                    imsValues, null, null
++                )
++            } else {
++                context.contentResolver.insert(APN_URI, imsValues)
++            }
++        }.onFailure { Log.w(TAG, "ensureDedicatedDomesticImsApn skipped", it) }
+     }
+ 
+     private fun findExistingApnId(
 diff --git a/app/src/main/java/io/github/vvb2060/ims/privileged/CaptivePortalFixer.kt b/app/src/main/java/io/github/vvb2060/ims/privileged/CaptivePortalFixer.kt
 index 93ecb13..d0ec336 100644
 --- a/app/src/main/java/io/github/vvb2060/ims/privileged/CaptivePortalFixer.kt
@@ -792,7 +876,7 @@ index 93ecb13..d0ec336 100644
 +    }
  }
 diff --git a/app/src/main/java/io/github/vvb2060/ims/privileged/ImsModifier.kt b/app/src/main/java/io/github/vvb2060/ims/privileged/ImsModifier.kt
-index 96fffc2..722ec11 100644
+index 96fffc2..22f3e84 100644
 --- a/app/src/main/java/io/github/vvb2060/ims/privileged/ImsModifier.kt
 +++ b/app/src/main/java/io/github/vvb2060/ims/privileged/ImsModifier.kt
 @@ -12,6 +12,10 @@ import android.system.Os
@@ -823,7 +907,7 @@ index 96fffc2..722ec11 100644
          ): Bundle {
              val bundle = Bundle()
              // 运营商名称
-@@ -83,62 +90,66 @@ class ImsModifier : Instrumentation() {
+@@ -83,62 +90,72 @@ class ImsModifier : Instrumentation() {
              normalizeMncForOverride(countryMncHint)?.let {
                  bundle.putString(BUNDLE_COUNTRY_MNC_HINT, it)
              }
@@ -880,7 +964,8 @@ index 96fffc2..722ec11 100644
 +                enableCrossSIM
 +            )
  
-             // VoWiFi 配置
+-            // VoWiFi 配置
++            // VoWiFi 配置（当国内 460 卡关闭 VoWiFi 时，显式写入 false 防止 QNS 在连着室内 Wi-Fi 时把 IMS 切到不存在的 IWLAN ePDG）
 +            bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_WFC_IMS_AVAILABLE_BOOL, enableVoWiFi)
 +            bundle.putBoolean(CarrierConfigManager.KEY_CARRIER_DEFAULT_WFC_IMS_ENABLED_BOOL, enableVoWiFi)
 +            bundle.putBoolean(
@@ -907,7 +992,13 @@ index 96fffc2..722ec11 100644
 +                    bundle.putInt(CarrierConfigManager.KEY_CARRIER_DEFAULT_WFC_IMS_ROAMING_MODE_INT, 2)
 +                } else {
 +                    bundle.putBoolean(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN, true)
++                    bundle.putBoolean("carrier_wfc_ims_roaming_available_bool", false)
++                    bundle.putBoolean("carrier_default_wfc_ims_roaming_enabled_bool", false)
 +                }
++            } else {
++                bundle.putBoolean(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN, true)
++                bundle.putBoolean("carrier_wfc_ims_roaming_available_bool", false)
++                bundle.putBoolean("carrier_default_wfc_ims_roaming_enabled_bool", false)
              }
  
 -            // VoNR (5G 语音) 配置
@@ -923,7 +1014,7 @@ index 96fffc2..722ec11 100644
              }
  
              // 5G NR 配置
-@@ -267,6 +278,14 @@ class ImsModifier : Instrumentation() {
+@@ -267,6 +284,14 @@ class ImsModifier : Instrumentation() {
              val baseValues = if (reset) null else arguments.toPersistableBundle()
              for (subId in subIds) {
                  val values = baseValues?.let { PersistableBundle(it) }
@@ -938,7 +1029,7 @@ index 96fffc2..722ec11 100644
                  Log.i(TAG, "overrideConfig for subId $subId with values $values")
                  applyOverrideConfig(
                      cm,
-@@ -276,8 +295,15 @@ class ImsModifier : Instrumentation() {
+@@ -276,8 +301,15 @@ class ImsModifier : Instrumentation() {
                  )
                  if (reset) {
                      clearCarrierTestOverride(subId)
@@ -956,7 +1047,7 @@ index 96fffc2..722ec11 100644
                  }
              }
          } finally {
-@@ -365,15 +391,16 @@ class ImsModifier : Instrumentation() {
+@@ -365,15 +397,16 @@ class ImsModifier : Instrumentation() {
          val telephony = ITelephony.Stub.asInterface(ShizukuBinderWrapper(binder))
              ?: throw IllegalStateException("ITelephony unavailable")
          Log.i(TAG, "setCarrierTestOverride for subId=$subId mccmnc=$mccmnc")
@@ -979,7 +1070,7 @@ index 96fffc2..722ec11 100644
              null,
              null
          )
-@@ -386,43 +413,138 @@ class ImsModifier : Instrumentation() {
+@@ -386,43 +419,138 @@ class ImsModifier : Instrumentation() {
          val telephony = ITelephony.Stub.asInterface(ShizukuBinderWrapper(binder))
              ?: throw IllegalStateException("ITelephony unavailable")
  
@@ -1030,11 +1121,14 @@ index 96fffc2..722ec11 100644
  
 +    private fun syncImsUserSettingsSafely(subId: Int, values: PersistableBundle) {
 +        val imsManager = runCatching { context.getSystemService(ImsManager::class.java) }.getOrNull() ?: return
++        val mccmnc = resolveActiveSubscriptionMccMnc(subId).orEmpty()
++        val isDomestic460 = mccmnc.startsWith("460")
 +        val volteEnabled = values.getBoolean(CarrierConfigManager.KEY_CARRIER_VOLTE_AVAILABLE_BOOL, true)
-+        val vowifiEnabled = values.getBoolean(CarrierConfigManager.KEY_CARRIER_WFC_IMS_AVAILABLE_BOOL, true)
++        val vowifiEnabled = values.getBoolean(CarrierConfigManager.KEY_CARRIER_WFC_IMS_AVAILABLE_BOOL, !isDomestic460)
 +        val vtEnabled = values.getBoolean(CarrierConfigManager.KEY_CARRIER_VT_AVAILABLE_BOOL, true)
-+        val vonrEnabled = values.getBoolean(CarrierConfigManager.KEY_VONR_ENABLED_BOOL, true)
-+        val roamingWfcAllowed = values.containsKey(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN) &&
++        val vonrEnabled = values.getBoolean(CarrierConfigManager.KEY_VONR_ENABLED_BOOL, !isDomestic460)
++        val roamingWfcAllowed = vowifiEnabled &&
++            values.containsKey(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN) &&
 +            !values.getBoolean(KEY_QNS_BLOCK_IWLAN_INTL_ROAM_NO_WWAN, true)
 +
 +        runCatching {
@@ -1049,21 +1143,23 @@ index 96fffc2..722ec11 100644
 +                    )
 +                }
 +            }
-+            if (vowifiEnabled) {
++            if (!isDomestic460 || !vowifiEnabled) {
 +                runCatching {
 +                    pm.setProvisioningStatusForCapability(
 +                        voiceCap,
 +                        ImsRegistrationImplBase.REGISTRATION_TECH_IWLAN,
-+                        true
++                        vowifiEnabled && !isDomestic460
 +                    )
 +                }
 +            }
-+            runCatching {
-+                pm.setProvisioningStatusForCapability(
-+                    voiceCap,
-+                    ImsRegistrationImplBase.REGISTRATION_TECH_NR,
-+                    vonrEnabled
-+                )
++            if (!isDomestic460 || !vonrEnabled) {
++                runCatching {
++                    pm.setProvisioningStatusForCapability(
++                        voiceCap,
++                        ImsRegistrationImplBase.REGISTRATION_TECH_NR,
++                        vonrEnabled
++                    )
++                }
 +            }
 +        }.onFailure { Log.w(TAG, "syncImsUserSettingsSafely: ProvisioningManager sync skipped for subId=$subId", it) }
 +
@@ -1071,35 +1167,30 @@ index 96fffc2..722ec11 100644
 +            val mmTel = imsManager.getImsMmTelManager(subId)
 +            val boolType = Boolean::class.javaPrimitiveType
 +            val intType = Int::class.javaPrimitiveType
++            runCatching {
++                mmTel.javaClass.getMethod("setAdvancedCallingSettingEnabled", boolType)
++                    .invoke(mmTel, volteEnabled)
++            }
 +            if (volteEnabled) {
 +                runCatching {
-+                    mmTel.javaClass.getMethod("setAdvancedCallingSettingEnabled", boolType)
-+                        .invoke(mmTel, true)
-+                }
-+            }
-+            if (vtEnabled && volteEnabled) {
-+                runCatching {
 +                    mmTel.javaClass.getMethod("setVtSettingEnabled", boolType)
-+                        .invoke(mmTel, true)
++                        .invoke(mmTel, vtEnabled)
 +                }
 +            }
-+            if (vowifiEnabled) {
++            // Always write BOTH true and false so turning VoWiFi OFF on a 460 SIM immediately clears
++            // telephony.db wfc_ims_enabled=0 and stops QNS from hijacking IMS onto dead IWLAN!
++            runCatching {
++                mmTel.javaClass.getMethod("setVoWiFiSettingEnabled", boolType)
++                    .invoke(mmTel, vowifiEnabled)
++            }
++            runCatching {
++                mmTel.javaClass.getMethod("setVoWiFiRoamingSettingEnabled", boolType)
++                    .invoke(mmTel, roamingWfcAllowed)
++            }
++            if (roamingWfcAllowed && !isDomestic460) {
 +                runCatching {
-+                    mmTel.javaClass.getMethod("setVoWiFiSettingEnabled", boolType)
-+                        .invoke(mmTel, true)
-+                }
-+                if (roamingWfcAllowed) {
-+                    runCatching {
-+                        mmTel.javaClass.getMethod("setVoWiFiRoamingSettingEnabled", boolType)
-+                            .invoke(mmTel, true)
-+                    }
-+                    val mccmnc = resolveActiveSubscriptionMccMnc(subId).orEmpty()
-+                    if (!mccmnc.startsWith("460")) {
-+                        runCatching {
-+                            mmTel.javaClass.getMethod("setVoWiFiRoamingModeSetting", intType)
-+                                .invoke(mmTel, ImsMmTelManager.WIFI_MODE_WIFI_PREFERRED)
-+                        }
-+                    }
++                    mmTel.javaClass.getMethod("setVoWiFiRoamingModeSetting", intType)
++                        .invoke(mmTel, ImsMmTelManager.WIFI_MODE_WIFI_PREFERRED)
 +                }
 +            }
 +            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -1587,18 +1678,20 @@ index 0000000..b668935
 +    }
 +}
 diff --git a/app/src/main/java/io/github/vvb2060/ims/ui/MainActivity.kt b/app/src/main/java/io/github/vvb2060/ims/ui/MainActivity.kt
-index 58ea27a..185e570 100644
+index 58ea27a..1ee7c0f 100644
 --- a/app/src/main/java/io/github/vvb2060/ims/ui/MainActivity.kt
 +++ b/app/src/main/java/io/github/vvb2060/ims/ui/MainActivity.kt
-@@ -121,6 +121,7 @@ import androidx.compose.ui.window.Dialog
+@@ -121,7 +121,9 @@ import androidx.compose.ui.window.Dialog
  import androidx.compose.ui.window.DialogProperties
  import androidx.core.content.FileProvider
  import androidx.core.net.toUri
 +import androidx.lifecycle.Lifecycle
  import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import io.github.vvb2060.ims.BootAutoReapplier
  import io.github.vvb2060.ims.BuildConfig
  import io.github.vvb2060.ims.R
-@@ -144,10 +145,12 @@ import io.github.vvb2060.ims.privileged.ImsModifier
+ import io.github.vvb2060.ims.UpdateApkCleanup
+@@ -144,10 +146,12 @@ import io.github.vvb2060.ims.privileged.ImsModifier
  import io.github.vvb2060.ims.tiles.SIM1IMSStatusTileService
  import io.github.vvb2060.ims.tiles.SIM1VoLTETileService
  import io.github.vvb2060.ims.tiles.SIM2IMSStatusTileService
@@ -1611,7 +1704,7 @@ index 58ea27a..185e570 100644
  import kotlinx.coroutines.flow.collect
  import kotlinx.coroutines.launch
  import kotlinx.coroutines.withContext
-@@ -335,7 +338,10 @@ private fun requestAddQuickSettingsTile(
+@@ -335,7 +339,10 @@ private fun requestAddQuickSettingsTile(
          statusBarManager.requestAddTileService(
              ComponentName(context, tileClass),
              label,
@@ -1623,7 +1716,7 @@ index 58ea27a..185e570 100644
              context.mainExecutor,
          ) { resultCode ->
              val messageRes = when (resultCode) {
-@@ -665,6 +671,32 @@ class MainActivity : BaseActivity() {
+@@ -665,6 +672,32 @@ class MainActivity : BaseActivity() {
                  }
              }
          }
@@ -1656,7 +1749,55 @@ index 58ea27a..185e570 100644
  
          val handleFeatureSwitchChange: (SimSelection?, Feature, FeatureValue) -> Unit =
              handleFeatureSwitchChange@{ targetSim, feature, value ->
-@@ -1181,6 +1213,7 @@ class MainActivity : BaseActivity() {
+@@ -1003,16 +1036,34 @@ class MainActivity : BaseActivity() {
+                                     featureSwitches[Feature.VOLTE] ?: defaultFeatureValue(Feature.VOLTE)
+                                 val oldVowifiUi =
+                                     featureSwitches[Feature.VOWIFI] ?: defaultFeatureValue(Feature.VOWIFI)
++                                val oldVonrUi =
++                                    featureSwitches[Feature.VONR] ?: defaultFeatureValue(Feature.VONR)
+                                 val oldVolteCommitted =
+                                     committedFeatureSwitches[Feature.VOLTE] ?: defaultFeatureValue(Feature.VOLTE)
+                                 val oldVowifiCommitted =
+                                     committedFeatureSwitches[Feature.VOWIFI] ?: defaultFeatureValue(Feature.VOWIFI)
++                                val oldVonrCommitted =
++                                    committedFeatureSwitches[Feature.VONR] ?: defaultFeatureValue(Feature.VONR)
++                                val isDomesticCn = BootAutoReapplier.isChinaDomesticSim(sim.mcc, sim.iccId)
+                                 try {
+                                     val enabledValue = FeatureValue(true, FeatureValueType.BOOLEAN)
++                                    val disabledValue = FeatureValue(false, FeatureValueType.BOOLEAN)
+                                     featureSwitches[Feature.VOLTE] = enabledValue
+-                                    featureSwitches[Feature.VOWIFI] = enabledValue
+                                     committedFeatureSwitches[Feature.VOLTE] = enabledValue
+-                                    committedFeatureSwitches[Feature.VOWIFI] = enabledValue
++                                    if (isDomesticCn) {
++                                        // Mainland China 460 carriers have no 3GPP VoWiFi ePDG; keeping VoWiFi enabled
++                                        // causes Pixel QNS to hand IMS over to dead IWLAN on indoor Wi-Fi and block VoLTE!
++                                        // Also disable VoNR on register so Android 17 anchors reliably on 4G LTE VoLTE.
++                                        featureSwitches[Feature.VOWIFI] = disabledValue
++                                        committedFeatureSwitches[Feature.VOWIFI] = disabledValue
++                                        featureSwitches[Feature.VOWIFI_ROAMING_AIRPLANE] = disabledValue
++                                        committedFeatureSwitches[Feature.VOWIFI_ROAMING_AIRPLANE] = disabledValue
++                                        featureSwitches[Feature.VONR] = disabledValue
++                                        committedFeatureSwitches[Feature.VONR] = disabledValue
++                                    } else {
++                                        featureSwitches[Feature.VOWIFI] = enabledValue
++                                        committedFeatureSwitches[Feature.VOWIFI] = enabledValue
++                                    }
+                                     Toast.makeText(
+                                         context,
+                                         R.string.ims_register_apply_then_register,
+@@ -1032,8 +1083,10 @@ class MainActivity : BaseActivity() {
+                                         )
+                                         featureSwitches[Feature.VOLTE] = oldVolteUi
+                                         featureSwitches[Feature.VOWIFI] = oldVowifiUi
++                                        featureSwitches[Feature.VONR] = oldVonrUi
+                                         committedFeatureSwitches[Feature.VOLTE] = oldVolteCommitted
+                                         committedFeatureSwitches[Feature.VOWIFI] = oldVowifiCommitted
++                                        committedFeatureSwitches[Feature.VONR] = oldVonrCommitted
+                                         Toast.makeText(
+                                             context,
+                                             context.getString(R.string.ims_register_apply_failed, applyResultMsg),
+@@ -1181,6 +1234,7 @@ class MainActivity : BaseActivity() {
                                      enable5GThreshold = (mapToDump[Feature.FIVE_G_THRESHOLDS]?.data ?: true) as Boolean,
                                      enable5GPlusIcon = (mapToDump[Feature.FIVE_G_PLUS_ICON]?.data ?: true) as Boolean,
                                      enableShow4GForLTE = (mapToDump[Feature.SHOW_4G_FOR_LTE]?.data ?: false) as Boolean,
@@ -1664,7 +1805,7 @@ index 58ea27a..185e570 100644
                                  )
                                  val snapshotText = buildEditableConfigSnapshotText(
                                      selectedSim = sim,
-@@ -1923,6 +1956,7 @@ private fun ExtraToolsPage(
+@@ -1923,6 +1977,7 @@ private fun ExtraToolsPage(
          state = captivePortalFixState,
          onFixCaptivePortal = onFixCaptivePortal,
      )
@@ -1672,7 +1813,7 @@ index 58ea27a..185e570 100644
      NetworkExitCard(
          checking = networkExitChecking,
          status = networkExitStatus,
-@@ -2148,6 +2182,16 @@ private fun QuickSettingsGuideCard(
+@@ -2148,6 +2203,16 @@ private fun QuickSettingsGuideCard(
                  fontSize = 12.sp,
                  color = MaterialTheme.colorScheme.outline,
              )
@@ -1690,7 +1831,7 @@ index 58ea27a..185e570 100644
                  QuickTileButton(
                      label = stringResource(R.string.qs_add_volte_sim_1),
 diff --git a/app/src/main/java/io/github/vvb2060/ims/viewmodel/MainViewModel.kt b/app/src/main/java/io/github/vvb2060/ims/viewmodel/MainViewModel.kt
-index 078e45d..8475e7c 100644
+index 078e45d..ebbf835 100644
 --- a/app/src/main/java/io/github/vvb2060/ims/viewmodel/MainViewModel.kt
 +++ b/app/src/main/java/io/github/vvb2060/ims/viewmodel/MainViewModel.kt
 @@ -14,6 +14,7 @@ import android.widget.Toast
@@ -1701,7 +1842,7 @@ index 078e45d..8475e7c 100644
  import io.github.vvb2060.ims.BuildConfig
  import io.github.vvb2060.ims.R
  import io.github.vvb2060.ims.ShizukuProvider
-@@ -75,8 +76,10 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
+@@ -75,8 +76,12 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
          private const val ISSUE_FAILURE_LOG_MAX_LINES = 200
          private const val CAPTIVE_PORTAL_CHECK_TIMEOUT_MS = 2_500
          private const val NETWORK_EXIT_CHECK_TIMEOUT_MS = 4_000
@@ -1709,12 +1850,14 @@ index 078e45d..8475e7c 100644
 -        private const val IMS_REGISTER_RETRY_DELAY_MS = 2_000L
 +        private const val IMS_REGISTER_SETTLE_RETRY_COUNT = 3
 +        private const val IMS_REGISTER_SETTLE_DELAY_MS = 1_200L
++        private const val IMS_REGISTER_CN_SETTLE_RETRY_COUNT = 10
++        private const val IMS_REGISTER_CN_SETTLE_DELAY_MS = 1_500L
 +        private const val IMS_REGISTER_RETRY_COUNT = 10
 +        private const val IMS_REGISTER_RETRY_DELAY_MS = 1_500L
          private const val NETWORK_EXIT_API_URL = "https://ipapi.co/json/"
          private const val PROJECT_SOURCE_AD_SLOTS_PATH = "/api/sources/carrier-ims/ad-slots"
          private const val PROJECT_PUBLIC_AD_SLOTS_PATH = "/api/project/public-ad-slots?project_id=carrier-ims"
-@@ -409,6 +412,7 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
+@@ -409,6 +414,7 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
              if (selectedSim.subId == -1) null else selectedSim.mnc
          val enableVoLTE = (map[Feature.VOLTE]?.data ?: true) as Boolean
          val enableVoWiFi = (map[Feature.VOWIFI]?.data ?: true) as Boolean
@@ -1722,7 +1865,7 @@ index 078e45d..8475e7c 100644
          val enableVT = (map[Feature.VT]?.data ?: true) as Boolean
          val enableVoNR = (map[Feature.VONR]?.data ?: true) as Boolean
          val enableCrossSIM = (map[Feature.CROSS_SIM]?.data ?: true) as Boolean
-@@ -432,7 +436,8 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
+@@ -432,7 +438,8 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
              enable5GNR,
              enable5GThreshold,
              enable5GPlusIcon,
@@ -1732,7 +1875,7 @@ index 078e45d..8475e7c 100644
          )
          bundle.putInt(ImsModifier.BUNDLE_SELECT_SIM_ID, selectedSim.subId)
          bundle.putBoolean(ImsModifier.BUNDLE_PREFER_PERSISTENT, canUsePersistentOverride)
-@@ -442,6 +447,7 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
+@@ -442,6 +449,7 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
          if (resultMsg == null) {
              // 仅在应用成功后保存配置，避免本地状态与系统状态不一致
              saveConfiguration(selectedSim.subId, map, countryMccOverride)
@@ -1740,29 +1883,33 @@ index 078e45d..8475e7c 100644
          }
          return resultMsg
      }
-@@ -535,24 +541,77 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
+@@ -535,24 +543,83 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
  
      suspend fun registerIms(subId: Int): ImsRegisterResult {
          if (subId < 0) return ImsRegisterResult(null, "invalid subId")
-+        // Phase 1: after overrideConfig broadcasts ACTION_CARRIER_CONFIG_CHANGED, ImsResolver & modem
-+        // start attaching the IMS PDN / ePDG session. Wait up to 3.6s first so we do not tear down
-+        // an in-progress SIP REGISTER handshake with an immediate 0ms resetIms(slotIndex) collision.
 +        if (readImsRegistrationStatus(subId) == true) {
 +            toast(application.getString(R.string.ims_register_success))
 +            return ImsRegisterResult(true, null)
 +        }
++        val targetSim = _allSimList.value.firstOrNull { it.subId == subId }
++        val isDomesticCn = targetSim != null &&
++            BootAutoReapplier.isChinaDomesticSim(targetSim.mcc, targetSim.iccId)
++
++        // Phase 1: allow natural IMS PDN / ePDG attach triggered by ACTION_CARRIER_CONFIG_CHANGED.
++        // On Android 17 + China Telecom (460/11), cellular IMS registration takes 15-60s and firing
++        // resetIms prematurely at 0-3s aborts the in-progress attach. Give domestic 460 SIMs a full
++        // 15s natural settle window before considering resetIms.
 +        val settledStatus = waitForImsRegistrationStatus(
 +            subId = subId,
-+            retries = IMS_REGISTER_SETTLE_RETRY_COUNT,
-+            delayMs = IMS_REGISTER_SETTLE_DELAY_MS,
++            retries = if (isDomesticCn) IMS_REGISTER_CN_SETTLE_RETRY_COUNT else IMS_REGISTER_SETTLE_RETRY_COUNT,
++            delayMs = if (isDomesticCn) IMS_REGISTER_CN_SETTLE_DELAY_MS else IMS_REGISTER_SETTLE_DELAY_MS,
 +        )
 +        if (settledStatus == true) {
 +            toast(application.getString(R.string.ims_register_success))
 +            return ImsRegisterResult(true, null)
 +        }
 +
-+        // Phase 2: still unregistered after natural settle -> trigger hard IMS stack reset and poll up to 15s
-+        // to accommodate weak indoor cellular VoLTE/VoNR PDN setup and cross-border VoWiFi ePDG IKEv2 handshakes.
++        // Phase 2: fallback hard reset + 15s poll
          val resultMsg = ShizukuProvider.restartImsRegistration(application, subId)
          if (resultMsg != null) {
              toast(application.getString(R.string.ims_restart_failed, resultMsg), false)
@@ -1780,6 +1927,8 @@ index 078e45d..8475e7c 100644
 +            false -> {
 +                if (shouldShowRoamingAirplaneAdvice(subId)) {
 +                    toast(application.getString(R.string.ims_register_roaming_need_airplane), false)
++                } else if (isDomesticCn) {
++                    toast(application.getString(R.string.ims_register_cn_carrier_settling), false)
 +                } else {
 +                    toast(application.getString(R.string.ims_register_pending), false)
 +                }
@@ -1823,7 +1972,20 @@ index 078e45d..8475e7c 100644
              val status = readImsRegistrationStatus(subId)
              lastStatus = status
              if (status == true) return true
-@@ -1141,6 +1200,7 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
+@@ -807,10 +874,11 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
+             else -> "internet"
+         }
+         val name = selectedSim.carrierName.ifBlank { selectedSim.showTitle }.ifBlank { "Carrier IMS APN" }
++        val apnType = if (mcc == "460") "default,supl,hipri,fota,cbs" else "default,supl,ims"
+         return ApnDraftConfig(
+             name = name,
+             apn = apn,
+-            type = "default,supl,ims",
++            type = apnType,
+             mcc = mcc,
+             mnc = mnc,
+         )
+@@ -1141,6 +1209,7 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
              "vonr_enabled_bool" to "VoNR",
              "vonr_setting_visibility_bool" to "VoNR 开关可见",
              "sim_country_iso_override_string" to "SIM ISO 覆盖",
@@ -1831,7 +1993,7 @@ index 078e45d..8475e7c 100644
          )
          val diagReadKeys = linkedSetOf<String>().apply {
              addAll(keyToLabel.keys)
-@@ -1195,6 +1255,7 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
+@@ -1195,6 +1264,7 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
              val rows = listOf(
                  Feature.VOLTE to "VoLTE",
                  Feature.VOWIFI to "VoWiFi",
@@ -1839,7 +2001,7 @@ index 078e45d..8475e7c 100644
                  Feature.VT to "ViLTE",
                  Feature.CROSS_SIM to "跨SIM通话",
                  Feature.UT to "UT补充服务",
-@@ -1223,6 +1284,8 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
+@@ -1223,6 +1293,8 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
          }
          val savedMcc = loadSavedCountryMccOverride(selectedSim.subId)
          emitLine("- 本地保存 MCC 覆盖 = ${savedMcc.ifBlank { "(空)" }}")
@@ -1848,7 +2010,7 @@ index 078e45d..8475e7c 100644
  
          emitLine("[8/8] 结论")
          val selectedImsStatus = imsStatusBySubId[selectedSim.subId]
-@@ -1349,10 +1412,10 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
+@@ -1349,10 +1421,10 @@ class MainViewModel(private val application: Application) : AndroidViewModel(app
      }
  
      private suspend fun maybeRestoreSavedConfigurationAfterBoot() {
@@ -1878,10 +2040,10 @@ index 0000000..962338c
 +        android:pathData="M16.5,3C13.6,3 11.05,4.18 9.25,6.06L10.67,7.48C12.11,5.96 14.19,5 16.5,5C18.81,5 20.89,5.96 22.33,7.48L23.75,6.06C21.95,4.18 19.4,3 16.5,3ZM16.5,7C14.74,7 13.15,7.72 12.01,8.88L13.43,10.3C14.21,9.5 15.3,9 16.5,9C17.7,9 18.79,9.5 19.57,10.3L20.99,8.88C19.85,7.72 18.26,7 16.5,7ZM16.5,11C15.4,11 14.45,11.45 13.78,12.17L16.5,14.9L19.22,12.17C18.55,11.45 17.6,11 16.5,11ZM6.54,5C6.6,5.89 6.75,6.76 6.99,7.59L5.79,8.79C5.38,7.59 5.12,6.32 5.03,5H6.54ZM16.4,17.02C17.25,17.26 18.12,17.41 19,17.47V18.96C17.68,18.87 16.41,18.61 15.2,18.21L16.4,17.02ZM7.5,3H4C3.45,3 3,3.45 3,4C3,13.39 10.61,21 20,21C20.55,21 21,20.55 21,20V16.51C21,15.96 20.55,15.51 20,15.51C18.76,15.51 17.55,15.31 16.43,14.94C16.08,14.82 15.69,14.9 15.41,15.18L13.21,17.38C10.38,15.93 8.06,13.62 6.62,10.79L8.82,8.59C9.1,8.31 9.18,7.92 9.07,7.57C8.7,6.45 8.5,5.25 8.5,4C8.5,3.45 8.05,3 7.5,3Z" />
 +</vector>
 diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
-index c5d7083..81a4eca 100644
+index c5d7083..ff34372 100644
 --- a/app/src/main/res/values-zh-rCN/strings.xml
 +++ b/app/src/main/res/values-zh-rCN/strings.xml
-@@ -320,4 +320,37 @@
+@@ -320,4 +320,38 @@
  
      <!-- Logcat -->
      <string name="title_filter_log_level">请选择日志过滤等级</string>
@@ -1918,12 +2080,13 @@ index c5d7083..81a4eca 100644
 +    <string name="ntp_restore_success">已恢复系统默认授时</string>
 +    <string name="ntp_fix_failed">授时设置失败：%s</string>
 +    <string name="ims_register_roaming_need_airplane">海外卡挂漫游基站易被拦截，请开启「漫游飞行通话」磁贴后再试</string>
++    <string name="ims_register_cn_carrier_settling">国内卡基带注册约需30-60秒，请勿连点，留在此页会自动刷新</string>
  </resources>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index a8e9c7e..5eb6ed7 100644
+index a8e9c7e..86e784c 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -320,4 +320,37 @@
+@@ -320,4 +320,38 @@
  
      <!-- Logcat -->
      <string name="title_filter_log_level">Select filter log level</string>
@@ -1960,13 +2123,14 @@ index a8e9c7e..5eb6ed7 100644
 +    <string name="ntp_restore_success">Default NTP restored</string>
 +    <string name="ntp_fix_failed">NTP fix failed: %s</string>
 +    <string name="ims_register_roaming_need_airplane">Roaming tower may block IMS; enable Roaming VoWiFi tile first</string>
++    <string name="ims_register_cn_carrier_settling">Domestic SIM IMS can take 30-60s on Android 17; stay on this page to auto-refresh</string>
  </resources>
 diff --git a/app/src/test/java/io/github/vvb2060/ims/DualSimChinaHelperTest.kt b/app/src/test/java/io/github/vvb2060/ims/DualSimChinaHelperTest.kt
 new file mode 100644
-index 0000000..2624bf9
+index 0000000..4278f04
 --- /dev/null
 +++ b/app/src/test/java/io/github/vvb2060/ims/DualSimChinaHelperTest.kt
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,141 @@
 +package io.github.vvb2060.ims
 +
 +import io.github.vvb2060.ims.model.SimSelection
@@ -2089,6 +2253,22 @@ index 0000000..2624bf9
 +                hasDomesticChinaSim = false,
 +                isNetworkRoaming = false,
 +            )
++        )
++    }
++
++    @Test
++    fun stripsImsFromChinaDomesticDataApnTypeToPreventImsBearerHijack() {
++        assertEquals(
++            "default,supl",
++            BootAutoReapplier.sanitizeApnTypeForCarrier("460", "ctnet", "default,supl,ims")
++        )
++        assertEquals(
++            "ims",
++            BootAutoReapplier.sanitizeApnTypeForCarrier("460", "ims", "ims")
++        )
++        assertEquals(
++            "default,supl,ims",
++            BootAutoReapplier.sanitizeApnTypeForCarrier("234", "wap.vodafone.co.uk", "default,supl,ims")
 +        )
 +    }
 +}

@@ -4,11 +4,11 @@
 
 ## 2026-12-26
 
-### `projects/pixel-voxi-wfc` — 室内弱信号与双卡 IMS 注册稳定性重构
-- **两阶段无损注册状态机（消除 `0ms` 双重重置冲撞）**：修复上游点按「IMS 注册状态」及快捷磁贴时在 `overrideConfig` 广播 `ACTION_CARRIER_CONFIG_CHANGED` 后 `0ms` 立即调用 `ITelephony.resetIms(slotIndex)` 掐断基带正在建立的 `ims` PDN / ePDG 握手、触发 T3396/SIP 退避定时器的缺陷。改为**第一阶段 3.6 秒自然收敛等待**（已自动注册则直接完成，不打断基带），**第二阶段仅在未收敛时执行 `resetIms` 并轮询最长 15 秒**，适配室内弱信号蜂窝承载建立（8–14s）与跨国 ePDG 隧道握手（8–13s）。
-- **修复 `PersistableBundle.putAll` 合并导致室内关不掉 `VoNR` 的缺陷**：上游 `ImsModifier.buildBundle` 仅在 `if (enableXxx)` 为真时写入布尔项、关闭时漏写 `false`，导致 AOSP `CarrierConfigLoader.overrideConfig` 内存合并保留旧 `true`。现对 `VoLTE`、`VoWiFi`、`VoNR`、`VT`、`UT`、`CrossSIM`、`漫游飞行 VoWiFi` 等所有开关显式写入 `true/false`，使室内 5G SA（`n78`）边缘信号下关闭 `VoNR` 后能真正回落并稳定锚定低频 4G LTE `VoLTE`。
-- **旁路 Provisioning 门控并同步系统级用户开关（`syncImsUserSettingsSafely`）**：补齐 `KEY_CARRIER_VOLTE_PROVISIONING_REQUIRED_BOOL = false`、`KEY_CARRIER_UT_PROVISIONING_REQUIRED_BOOL = false` 与默认开关项，并在特权委托期内同步 `ProvisioningManager`（`LTE`/`IWLAN`/`NR` 语音能力激活态）与 `ImsMmTelManager`（`setAdvancedCallingSettingEnabled`、`setVoWiFiSettingEnabled`、`setVoWiFiRoamingSettingEnabled`、`setVoNRSettingEnabled`）。
-- **前台实时状态自动回写与漫游未开飞行精准提示**：在 `IMS` 页新增前台 `RESUMED` 态每 5 秒自动刷新注册状态，避免后台延后 2–3 秒注册成功后界面开关仍卡在关闭；海外卡在未开启飞行模式时注册失败则精准提示开启「漫游飞行通话」磁贴，并补充第 4 项单元测试（`DualSimChinaHelperTest`）。
+### `projects/pixel-voxi-wfc` — 室内弱信号与双卡 IMS 注册稳定性重构（含国内 `460` 卡防 IWLAN 劫持与 APN 净化）
+- **根治国内 `460` 卡在室内连 Wi-Fi 时被 QNS 劫持至死胡同 `IWLAN` 的缺陷**：中国电信/移动/联通等 `460` 内地卡并不提供公网 3GPP VoWiFi ePDG 服务器，但上游点按「IMS 注册状态」时会无脑强开 `VoWiFi`，一旦同步开启系统 `wfc_ims_enabled=1`，在室内蜂窝弱信号（2 格）且连着满格 Wi-Fi 时，Pixel `QNS` 会将电信卡 IMS 承载从蜂窝切换至永远无法解析的 `IWLAN`，导致蜂窝 VoLTE 被堵死而「始终不成功」。现对 `460` 国内卡点注册时自动采用最佳蜂窝 VoLTE 组合（`VoLTE = ON`、`VoWiFi = OFF`、`VoNR = OFF`），并在 `syncImsUserSettingsSafely` 中双向显式回写 `setVoWiFiSettingEnabled(false)` 彻底清除数据库残留态。
+- **两阶段无损注册状态机（消除 `0ms` 双重重置冲撞 + 国内卡 `15s + 15s` 收敛窗口）**：修复上游在 `overrideConfig` 后 `0ms` 立即调用 `ITelephony.resetIms(slotIndex)` 掐断基带握手的缺陷；针对 Android 17 上中国电信 `460/11` 基带重注册需 15–60 秒的特性，给予国内卡第一阶段 15 秒无损收敛等待（海外卡 3.6 秒），未收敛再执行单次 `resetIms` 并轮询 15 秒。
+- **修复 `PersistableBundle.putAll` 合并漏洞与上游 `ctnet` 推荐 APN 污染**：对所有布尔开关显式写入 `true/false`，使关闭 `VoNR` / `VoWiFi` 真正覆盖内存旧值；同时修复上游「写入推荐 APN」对 `460` 卡错误附加 `ims` 类型（`type=default,supl,ims` 把专用 `ims` 语音信令劫持到公网 `ctnet`）的严重 Bug，自动剥离数据 APN 中的 `ims` 类型并独立补齐专用 `apn=ims`（`type=ims`、`IPV4V6`）承载记录。
+- **旁路 Provisioning 门控、前台 5 秒实时自刷新与分场景精准提示**：补齐免 Provisioning 门控项、前台 `RESUMED` 态每 5 秒自动回写注册开关状态、海外卡未开飞行提示及国内卡慢注册防连点提示，并扩展至 5 项单元测试（`DualSimChinaHelperTest`）。
 
 ### `ci` — 修复 GitHub Actions `sdkmanager` 废弃 `tools` 包构建报错
 - **移除过时的 `android-actions/setup-android@v3`**：Ubuntu 24.04 Runner 预装 `cmdline-tools 16.0` 已彻底移除古早 `tools` 包名，导致 `setup-android@v3` 报错退出。现改为直接使用预装 `$ANDROID_SDK_ROOT` 搭配 `sdkmanager` 按需安装 `platforms;android-36` 与 `build-tools;35.0.0`。

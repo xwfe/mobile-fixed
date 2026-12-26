@@ -39,11 +39,12 @@
 - **解决痛点**：Pixel 默认授时服务器 `time.android.com` 在国内无全局 UDP 代理时容易超时；一旦重启后系统时钟漂移，HTTPS 网页及 VOXI 的 IKEv2 / EAP-AKA 证书有效期校验都会失败。
 - **实现机制**：复用 `CaptivePortalFixer` 的 `WRITE_SECURE_SETTINGS` 借壳通道，一键将 `Settings.Global` 中的 `ntp_server` 切换为 `ntp.aliyun.com`（持久化保存在系统设置数据库中，重启后依然有效），出国时可一键清空恢复系统默认。
 
-## 模块 4：室内弱信号与双卡 IMS 注册稳定性增强（根治「IMS 暂未注册成功」）
+## 模块 4：室内弱信号与双卡 IMS 注册稳定性增强（根治「IMS 暂未注册成功」与国内卡「始终不成功」）
 
-- **解决痛点**：上游原版在室内弱信号或双卡跨网环境下点按 `IMS 注册状态` 时，经常随机弹出 **`IMS 暂未注册成功`**，时好时坏、极不稳定。
-- **四大原版缺陷与根治方案**：
-  1. **两阶段无损注册状态机（消除 `0ms` 双重重置冲撞）**：原版点注册时先执行 `overrideConfig`（广播 `ACTION_CARRIER_CONFIG_CHANGED`，`ImsResolver` 与 Pixel Shannon 基带已经开始建立 `ims` PDN / ePDG 隧道并发送 `SIP REGISTER`），紧接着 **`0ms` 无等待**立即调用 `ITelephony.resetIms(slotIndex)` 腰斩正在进行的握手，触发室内弱信号下的 `T3396` / SIP 退避定时器。现改为**第一阶段 3.6 秒自然收敛轮询**（`3 × 1.2s`，已自动注册则零中断直接完成），**第二阶段仅在未收敛时才调用 `resetIms` 并轮询最长 15 秒**（`10 × 1.5s`，一旦成功立即返回），完整覆盖室内弱信号蜂窝承载建立（8–14 秒）与跨国 VOXI ePDG 隧道握手（8–13 秒）。
-  2. **修复 `PersistableBundle.putAll` 合并漏洞，让室内关闭 `VoNR` 真正生效**：原版 `ImsModifier.buildBundle` 只在 `if (enableXxx)` 为真时写入键值、关闭时漏写 `false`，导致 AOSP `CarrierConfigLoader.overrideConfig` 在内存合并时一直保留旧 `true`。室内 5G SA（`n78` 高频穿墙弱）信号边缘波动时，即便在界面上关掉 `VoNR`，基带仍继续冲击 5G SA 导致 IMS 掉线。现对全部布尔开关显式写入 `true/false`（含 `KEY_VONR_ENABLED_BOOL` 与 `KEY_VONR_ON_BY_DEFAULT_BOOL`），室内关闭 `VoNR` 即可干净回落并稳定锚定低频 4G LTE `VoLTE`。
-  3. **旁路 Provisioning 激活门控并同步系统级用户开关（`syncImsUserSettingsSafely`）**：显式写入 `KEY_CARRIER_VOLTE_PROVISIONING_REQUIRED_BOOL = false` 与 `KEY_CARRIER_UT_PROVISIONING_REQUIRED_BOOL = false` 跳过 OMADM/Entitlement 校验等待，并在特权委托期内自动同步 `ProvisioningManager`（`LTE` / `IWLAN` / `NR` 语音激活态）与 `ImsMmTelManager`（`setAdvancedCallingSettingEnabled`、`setVoWiFiSettingEnabled`、`setVoWiFiRoamingSettingEnabled`、`setVoNRSettingEnabled`）。
-  4. **前台 `5 秒` 实时状态自刷新与漫游未开飞行精准提示**：`MainActivity` 在前台 `RESUMED` 态且停留在 `IMS` 页时每 5 秒自动静默刷新注册状态（后台零轮询不耗电），避免基带晚 2–3 秒注册成功后界面开关仍卡在关闭；若海外卡在未开启飞行模式时注册失败，自动识别国内双卡漫游环境并精准提示先开启「漫游飞行通话」磁贴断开漫游基站拦截。
+- **解决痛点**：上游原版在室内弱信号或双卡跨网环境下点按 `IMS 注册状态` 时，经常随机弹出 **`IMS 暂未注册成功`**；且对于中国电信等 `460` 内地卡，在室内连着满格 Wi-Fi、蜂窝只有 1–2 格弱信号时甚至会出现 **`subId=1 registered=false` 始终不成功**。
+- **五大原版缺陷与根治方案**：
+  1. **禁止国内 `460` 卡强开 `VoWiFi` 触发 QNS 死胡同 `IWLAN` 劫持**：中国电信/移动/联通等 `460` 内地卡不提供公网 3GPP ePDG 服务器，但原版点注册时无脑强开 `VoWiFi = true`。一旦系统写入 `wfc_ims_enabled = 1`，在室内蜂窝弱信号且连着满格 Wi-Fi 时，Pixel `QNS` 会把电信卡的 `IMS` 通道从蜂窝切到永远连不上的 `IWLAN`，彻底堵死蜂窝 VoLTE。现对 `460` 国内卡点注册时自动套用最佳蜂窝组合（`VoLTE = ON`、`VoWiFi = OFF`、`VoNR = OFF`），并通过 `ImsMmTelManager.setVoWiFiSettingEnabled(false)` 双向彻底清除系统数据库残留态。
+  2. **两阶段无损注册状态机（消除 `0ms` 双重重置冲撞 + 国内卡 15s 收敛窗口）**：原版点注册时在 `overrideConfig` 后 **`0ms` 无等待**立即调用 `ITelephony.resetIms(slotIndex)` 腰斩基带正在进行的握手。现对国内 `460` 卡提供**第一阶段 15 秒无损收敛等待**（适配 Android 17 上电信 `460/11` 15–60 秒的注册周期；海外卡为 3.6 秒），**第二阶段仅在未收敛时才调用单次 `resetIms` 并轮询 15 秒**。
+  3. **修复 `PersistableBundle.putAll` 合并漏洞与上游推荐 APN 污染**：所有布尔开关在 `buildBundle` 中显式写入 `true/false`；同时修复上游「写入推荐 APN」对 `460` 卡错误附加 `ims` 类型（`apn=ctnet` 写为 `default,supl,ims` 会将专用 `ims` 信令劫持到公网 `ctnet`）的严重 Bug，自动剥离数据 APN 中的 `ims` 并独立补齐专用 `apn=ims`（`type=ims`、`IPV4V6`）记录。
+  4. **旁路 Provisioning 激活门控并双向同步系统级用户开关（`syncImsUserSettingsSafely`）**：显式写入免 Provisioning 门控键值，并在特权委托期内双向同步 `ProvisioningManager` 与 `ImsMmTelManager` 用户开关（含 `true` 与 `false` 回写）。
+  5. **前台 `5 秒` 实时状态自刷新与分场景精准提示**：`MainActivity` 在前台 `RESUMED` 态且停留在 `IMS` 页时每 5 秒静默刷新注册状态（后台零轮询）；海外卡未开飞行模式时提示点亮「漫游飞行通话」磁贴，国内卡超过 30 秒仍在与核心网握手时提示勿反复连点重置。
